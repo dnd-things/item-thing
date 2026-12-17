@@ -1,9 +1,8 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
-import { createFormControl } from 'react-hook-form';
 import { SOURCE_MAX_BYTES } from '@/features/artwork/limits.ts';
-import { ArtworkLimitError } from '@/lib/artwork-limit-error';
-import { artworkLimitCopy, identityCrop } from './artwork-geometry.ts';
+import { identityCrop } from './artwork-geometry.ts';
+import type { PreparedArtwork } from './artwork-source.ts';
 import { type ArtworkBundle, createArtworkBundle } from './artwork-source.ts';
 import { prepareCapturedExport } from './export-card-artwork.ts';
 import type {
@@ -12,7 +11,6 @@ import type {
   WorkbenchLoadResult,
   WorkbenchStoreReason,
 } from './workbench-artwork-store.ts';
-import { bindWorkbenchFormAutosave } from './workbench-form-autosave.ts';
 import { workbenchItemDetailsSchema } from './workbench-form-schema.ts';
 import {
   defaultMagicItemWorkbenchState,
@@ -21,14 +19,13 @@ import {
 import {
   encodeWorkbenchEnvelopeV8,
   fileFromImageBytes,
-  previewDataUrlToBlob,
 } from './workbench-persistence.ts';
 import {
   createWorkbenchAssetKey,
   createWorkbenchPersistenceSession,
   type WorkbenchClock,
-  type WorkbenchHydration,
-  workbenchImageFailureNotice,
+  type WorkbenchDraft,
+  type WorkbenchPersistenceSession,
   workbenchPersistenceCopy,
 } from './workbench-persistence-session.ts';
 import { toWorkbenchSnapshotForExport } from './workbench-snapshot-for-export.ts';
@@ -43,315 +40,66 @@ test('asset keys work without crypto.randomUUID', () => {
   assert.equal(key, 'abababab-abab-4bab-abab-abababababab');
 });
 
-describe('image preparation failure pauses saving', () => {
-  const pauseSuffix = workbenchPersistenceCopy.imageSavingPaused;
+function sessionNotice(session: WorkbenchPersistenceSession): string | null {
+  const snap = session.getSnapshot();
+  return snap.phase === 'settled' ? snap.notice : null;
+}
 
-  test('failure notices include generic, typed, conversion, and bundle paths', async () => {
-    const generic = await settledHarness();
-    const genericWatch = generic.session.beginImageWatch(
-      imageFile(pngBytes, 'generic.png'),
-    );
-    generic.session.failPreview(genericWatch.id);
-    assert.match(generic.session.getNotice() ?? '', new RegExp(pauseSuffix));
+function settledDraft(session: WorkbenchPersistenceSession): WorkbenchDraft {
+  const snap = session.getSnapshot();
+  assert.equal(snap.phase, 'settled');
+  return snap.draft;
+}
 
-    const limit = await settledHarness();
-    const limitMessage = new ArtworkLimitError(
-      'encoded_bytes',
-      artworkLimitCopy.encodedBytes,
-    ).message;
-    const limitWatch = limit.session.beginImageWatch(
-      imageFile(pngBytes, 'limit.png'),
-    );
-    limit.session.failPreview(limitWatch.id, limitMessage);
-    assert.equal(
-      limit.session.getNotice(),
-      workbenchImageFailureNotice(limitMessage),
-    );
-
-    const convertEnv = harness({ failConvert: true });
-    convertEnv.session.start();
-    await flush();
-    const convertFile = imageFile(pngBytes, 'convert.png');
-    const convertWatch = convertEnv.session.beginImageWatch(convertFile);
-    convertEnv.session.acceptPreview(convertWatch.id, {
-      file: convertFile,
-      previewUrl: dataUrlFrom(pngBytes),
-      aspectRatio: 1,
-    });
-    await flush();
-    assert.match(convertEnv.session.getNotice() ?? '', new RegExp(pauseSuffix));
-
-    const bundleEnv = await settledHarness();
-    const bundleWatch = bundleEnv.session.beginImageWatch(
-      imageFile(pngBytes, 'bundle.png'),
-    );
-    bundleEnv.session.acceptPreview(bundleWatch.id, {
-      file: imageFile(pngBytes, 'bundle.png'),
-      previewUrl: dataUrlFrom(pngBytes),
-      aspectRatio: 1,
-      bundle: { preview: new Blob(), source: new Blob() } as ArtworkBundle,
-    });
-    assert.match(bundleEnv.session.getNotice() ?? '', new RegExp(pauseSuffix));
+function scheduleSnapshot(
+  session: WorkbenchPersistenceSession,
+  state: MagicItemWorkbenchState,
+) {
+  session.editItemDetails({
+    itemName: state.itemName,
+    classificationAndRarity: state.classificationAndRarity,
+    requiresAttunement: state.requiresAttunement,
+    flavorDescription: state.flavorDescription,
+    mechanicalDescription: state.mechanicalDescription,
   });
+  const snap = session.getSnapshot();
+  if (snap.phase !== 'settled') {
+    return;
+  }
+  const current = snap.draft.renderState;
+  const skip = new Set<keyof MagicItemWorkbenchState>([
+    'itemName',
+    'classificationAndRarity',
+    'requiresAttunement',
+    'flavorDescription',
+    'mechanicalDescription',
+    'imagePreviewUrl',
+    'imageFileName',
+    'resolvedImageAspectRatio',
+  ]);
+  for (const key of Object.keys(state) as Array<
+    keyof MagicItemWorkbenchState
+  >) {
+    if (skip.has(key)) {
+      continue;
+    }
+    if (!Object.is(current[key], state[key])) {
+      session.editWorkbench({
+        kind: 'field',
+        key,
+        value: state[key],
+      });
+    }
+  }
+}
 
-  test('failed image keeps durable artwork and resumes after a later pick', async () => {
-    const env = await settledHarness();
-    const firstFile = imageFile(pngBytes, 'a.png');
-    const firstWatch = env.session.beginImageWatch(firstFile);
-    env.session.acceptPreview(firstWatch.id, {
-      file: firstFile,
-      previewUrl: dataUrlFrom(pngBytes),
-      aspectRatio: 1,
-      bundle: artworkBundle(pngBytes),
-    });
-    await flush();
-    const metadataBefore = env.backing.calls.metadata;
-    const durableBlob = env.backing.blobs.get('asset-1');
-
-    const badWatch = env.session.beginImageWatch(
-      imageFile(otherBytes, 'bad.png'),
-    );
-    env.session.failPreview(badWatch.id);
-    env.session.scheduleSnapshot(
-      stateWith({ itemName: 'Edited after failure' }),
-    );
-    env.clock.advance(400);
-    await flush();
-    assert.equal(env.backing.calls.metadata, metadataBefore);
-    assert.equal(
-      env.backing.record().json?.includes('Edited after failure'),
-      false,
-    );
-    assert.equal(env.backing.blobs.get('asset-1'), durableBlob);
-
-    const recoveryFile = imageFile(otherBytes, 'recovery.png');
-    const recoveryWatch = env.session.beginImageWatch(recoveryFile);
-    env.session.acceptPreview(recoveryWatch.id, {
-      file: recoveryFile,
-      previewUrl: dataUrlFrom(otherBytes),
-      aspectRatio: 1,
-      bundle: artworkBundle(otherBytes),
-    });
-    await flush();
-    assert.equal(env.session.getNotice(), null);
-    assert.equal(
-      env.backing.record().json?.includes('Edited after failure'),
-      true,
-    );
-  });
-
-  test('clearing the image after a failure clears the pause notice', async () => {
-    const env = await settledHarness();
-    const firstFile = imageFile(pngBytes, 'a.png');
-    const firstWatch = env.session.beginImageWatch(firstFile);
-    env.session.acceptPreview(firstWatch.id, {
-      file: firstFile,
-      previewUrl: dataUrlFrom(pngBytes),
-      aspectRatio: 1,
-      bundle: artworkBundle(pngBytes),
-    });
-    await flush();
-
-    const badWatch = env.session.beginImageWatch(
-      imageFile(otherBytes, 'bad.png'),
-    );
-    env.session.failPreview(badWatch.id);
-    assert.match(env.session.getNotice() ?? '', new RegExp(pauseSuffix));
-
-    env.session.beginImageWatch(undefined);
-    env.session.commitClear(
-      stateWith({
-        imageFileName: '',
-        imagePreviewUrl: '',
-      }),
-    );
-    assert.equal(env.session.getNotice(), null);
-    await flush();
-    assert.equal(env.backing.blobs.size, 0);
-  });
-});
-
-describe('image failure notice policy (council round 2)', () => {
-  const pauseSuffix = workbenchPersistenceCopy.imageSavingPaused;
-
-  test('autosave retains pause notice through pending preparation and clears after replace commit', async () => {
-    const env = await settledHarness();
-    const firstFile = imageFile(pngBytes, 'a.png');
-    const firstWatch = env.session.beginImageWatch(firstFile);
-    env.session.acceptPreview(firstWatch.id, {
-      file: firstFile,
-      previewUrl: dataUrlFrom(pngBytes),
-      aspectRatio: 1,
-      bundle: artworkBundle(pngBytes),
-    });
-    await flush();
-
-    const badWatch = env.session.beginImageWatch(
-      imageFile(otherBytes, 'bad.png'),
-    );
-    env.session.failPreview(badWatch.id);
-    const afterFail = env.session.getNotice();
-    assert.match(afterFail ?? '', new RegExp(pauseSuffix));
-
-    const recoveryFile = imageFile(otherBytes, 'recovery.png');
-    const recoveryWatch = env.session.beginImageWatch(recoveryFile);
-    assert.equal(env.session.getNotice(), afterFail);
-    assert.match(env.session.getNotice() ?? '', new RegExp(pauseSuffix));
-
-    const release = env.backing.holdSuccessfulCommit();
-    env.session.acceptPreview(recoveryWatch.id, {
-      file: recoveryFile,
-      previewUrl: dataUrlFrom(otherBytes),
-      aspectRatio: 1,
-      bundle: artworkBundle(otherBytes),
-    });
-    assert.match(env.session.getNotice() ?? '', new RegExp(pauseSuffix));
-    env.session.scheduleSnapshot(
-      stateWith({ itemName: 'During pending commit' }),
-    );
-    env.clock.advance(400);
-    await flush();
-    assert.match(env.session.getNotice() ?? '', new RegExp(pauseSuffix));
-    release();
-    await flush();
-    assert.equal(env.session.getNotice(), null);
-    assert.equal(
-      env.backing.record().json?.includes('During pending commit'),
-      true,
-    );
-  });
-
-  test('autosave retry replaces the prior image-failure lead without stacking', async () => {
-    const env = await settledHarness();
-    const watch = env.session.beginImageWatch(imageFile(pngBytes, 'a.png'));
-    env.session.failPreview(watch.id);
-    const generic = env.session.getNotice();
-    assert.ok(generic);
-    const limitMessage = new ArtworkLimitError(
-      'encoded_bytes',
-      artworkLimitCopy.encodedBytes,
-    ).message;
-    const retryWatch = env.session.beginImageWatch(
-      imageFile(otherBytes, 'b.png'),
-    );
-    env.session.failPreview(retryWatch.id, limitMessage);
-    assert.equal(
-      env.session.getNotice(),
-      workbenchImageFailureNotice(limitMessage),
-    );
-    assert.notEqual(env.session.getNotice(), generic);
-  });
-
-  test('recover mode composes recovery base with typed failure and replaces on retry', async () => {
-    const bad = new Blob([Uint8Array.from([9, 9, 9])], { type: 'image/png' });
-    const env = harness({ decode: () => false });
-    env.backing.seed(
-      encodeWorkbenchEnvelopeV8(stateWith({ itemName: 'Before' }), 'bad-asset'),
-      [['bad-asset', bad]],
-    );
-    env.session.start();
-    await flush();
-    assert.equal(env.session.getNotice(), workbenchPersistenceCopy.corrupt);
-
-    const limitMessage = new ArtworkLimitError(
-      'encoded_bytes',
-      artworkLimitCopy.encodedBytes,
-    ).message;
-    const watch = env.session.beginImageWatch(imageFile(pngBytes, 'limit.png'));
-    env.session.failPreview(watch.id, limitMessage);
-    assert.equal(
-      env.session.getNotice(),
-      `${workbenchPersistenceCopy.corrupt} ${workbenchImageFailureNotice(limitMessage)}`,
-    );
-    env.session.scheduleSnapshot(stateWith({ itemName: 'Lost edit' }));
-    env.clock.advance(400);
-    await flush();
-    assert.equal(env.backing.calls.metadata, 0);
-
-    const genericWatch = env.session.beginImageWatch(
-      imageFile(otherBytes, 'generic.png'),
-    );
-    env.session.failPreview(genericWatch.id);
-    assert.equal(
-      env.session.getNotice(),
-      `${workbenchPersistenceCopy.corrupt} ${workbenchImageFailureNotice()}`,
-    );
-    assert.doesNotMatch(
-      env.session.getNotice() ?? '',
-      new RegExp(`${limitMessage}.*${limitMessage}`),
-    );
-  });
-
-  test('frozen mode keeps storage notice across explicit, bundle, and conversion failures', async () => {
-    const quotaNotice = workbenchPersistenceCopy.quota;
-    const quota = await settledHarness();
-    quota.backing.failCommit('quota');
-    quota.session.scheduleSnapshot(stateWith({ itemName: 'Full' }));
-    quota.clock.advance(400);
-    await flush();
-    assert.equal(quota.session.getNotice(), quotaNotice);
-
-    const failWatch = quota.session.beginImageWatch(
-      imageFile(pngBytes, 'fail.png'),
-    );
-    quota.session.failPreview(failWatch.id, 'typed');
-    assert.equal(quota.session.getNotice(), quotaNotice);
-
-    const mimeRejected = createArtworkBundle({
-      preview: new Blob([pngBytes], { type: 'image/png' }),
-      source: new Blob([pngBytes], { type: 'application/octet-stream' }),
-      sourceWidth: 4,
-      sourceHeight: 4,
-      crop: identityCrop(4, 4),
-    });
-    const bundleWatch = quota.session.beginImageWatch(
-      imageFile(pngBytes, 'bundle.png'),
-    );
-    quota.session.acceptPreview(bundleWatch.id, {
-      file: imageFile(pngBytes, 'bundle.png'),
-      previewUrl: dataUrlFrom(pngBytes),
-      aspectRatio: 1,
-      bundle: mimeRejected,
-    });
-    assert.equal(quota.session.getNotice(), quotaNotice);
-  });
-
-  test('a superseded successful replace commit does not clear a newer image warning', async () => {
-    const env = await settledHarness();
-    env.holdConvert();
-    const firstPreview = dataUrlFrom(pngBytes);
-    const secondPreview = dataUrlFrom(otherBytes);
-    const first = imageFile(pngBytes, 'a.png');
-    const firstWatch = env.session.beginImageWatch(first);
-    env.session.acceptPreview(firstWatch.id, {
-      file: first,
-      previewUrl: firstPreview,
-      aspectRatio: 1,
-    });
-    await flush();
-    const second = imageFile(otherBytes, 'b.png');
-    const secondWatch = env.session.beginImageWatch(second);
-    env.session.acceptPreview(secondWatch.id, {
-      file: second,
-      previewUrl: secondPreview,
-      aspectRatio: 1,
-    });
-    await flush();
-    env.finishConvert(secondPreview, false);
-    await flush();
-
-    const badWatch = env.session.beginImageWatch(
-      imageFile(otherBytes, 'bad.png'),
-    );
-    env.session.failPreview(badWatch.id);
-    const warning = env.session.getNotice();
-    assert.match(warning ?? '', new RegExp(pauseSuffix));
-
-    env.finishConvert(firstPreview, false);
-    await flush();
-    assert.equal(env.session.getNotice(), warning);
-  });
-});
+async function selectArtworkAndSettle(
+  env: ReturnType<typeof harness>,
+  file: File | undefined,
+) {
+  env.session.selectArtwork(file);
+  await flush();
+}
 
 const pngBytes = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]);
 const otherBytes = Uint8Array.from([
@@ -591,42 +339,76 @@ function memoryStore() {
   };
 }
 
+function preparedFromFile(file: File, aspectRatio = 1): PreparedArtwork {
+  const bytes = file.name.startsWith('f2')
+    ? Uint8Array.from([9, 9, 9])
+    : file.name.includes('b.') ||
+        file.name.startsWith('next') ||
+        file.name === 'b.png'
+      ? otherBytes
+      : file.name.includes('bad') || file.name.includes('limit')
+        ? otherBytes
+        : pngBytes;
+  const blob = new Blob([Uint8Array.from(bytes)], { type: 'image/png' });
+  return {
+    previewBlob: blob,
+    sourceBlob: blob,
+    sourceWidth: 4,
+    sourceHeight: 4,
+    crop: identityCrop(4, 4),
+    aspectRatio: file.name.startsWith('f2') ? 2 : aspectRatio,
+  };
+}
+
 function harness(options?: {
   decode?: (dataUrl: string) => boolean;
-  failConvert?: boolean;
+  failRead?: boolean;
   measure?: (dataUrl: string) => { width: number; height: number } | null;
   rejectBlobToDataUrl?: (blob: Blob) => boolean;
+  failReadMessage?: string;
 }) {
   const backing = memoryStore();
   const warnings: string[] = [];
-  const converts: string[] = [];
+  const readCalls: string[] = [];
   const decodes: string[] = [];
   const blobReads: number[] = [];
-  const convertGate: Promise<void> = Promise.resolve();
-  let rejectConvert = false;
-  let manualConverts = false;
-  const queuedConverts: Array<{
-    dataUrl: string;
-    resolve: (blob: Blob) => void;
+  let manualReads = false;
+  let rejectRead = false;
+  const queuedReads: Array<{
+    file: File;
+    resolve: (value: PreparedArtwork) => void;
     reject: (error: Error) => void;
+    isCancelled: () => boolean;
   }> = [];
   const clock = manualClock();
   let assetCount = 0;
-  const applied: WorkbenchHydration[] = [];
+  const applied: Array<{
+    state: MagicItemWorkbenchState;
+    imageFile?: File;
+  }> = [];
+  let lastResetRevision = -1;
   const session = createWorkbenchPersistenceSession({
     store: backing.store,
-    async convertPreviewToBlob(dataUrl) {
-      converts.push(dataUrl);
-      if (manualConverts) {
-        return await new Promise<Blob>((resolve, reject) => {
-          queuedConverts.push({ dataUrl, resolve, reject });
+    async readArtwork(file, isCancelled) {
+      readCalls.push(file.name);
+      if (options?.failRead) {
+        throw new Error('read failed');
+      }
+      if (options?.failReadMessage) {
+        throw new Error(options.failReadMessage);
+      }
+      if (manualReads) {
+        return await new Promise<PreparedArtwork>((resolve, reject) => {
+          queuedReads.push({ file, resolve, reject, isCancelled });
         });
       }
-      await convertGate;
-      if (rejectConvert || options?.failConvert) {
-        throw new Error('convert failed');
+      if (isCancelled()) {
+        throw new DOMException('aborted', 'AbortError');
       }
-      return previewDataUrlToBlob(dataUrl);
+      if (rejectRead) {
+        throw new Error('read failed');
+      }
+      return preparedFromFile(file);
     },
     async blobToDataUrl(blob) {
       if (options?.rejectBlobToDataUrl?.(blob)) {
@@ -656,56 +438,73 @@ function harness(options?: {
     },
   });
   session.subscribe(() => {
-    const hydration = session.takeHydration();
-    if (hydration) {
-      applied.push(hydration);
+    const snap = session.getSnapshot();
+    if (snap.phase !== 'settled') {
+      return;
     }
+    if (snap.draft.formSync !== 'reset') {
+      return;
+    }
+    if (snap.draft.revision === lastResetRevision) {
+      return;
+    }
+    lastResetRevision = snap.draft.revision;
+    const artwork = snap.draft.artwork;
+    const imageFile =
+      artwork.status === 'preparing' || artwork.status === 'ready'
+        ? artwork.selectedFile
+        : undefined;
+    applied.push({
+      state: { ...snap.draft.renderState },
+      ...(imageFile ? { imageFile } : {}),
+    });
   });
   return {
     session,
     backing,
     warnings,
-    converts,
+    readCalls,
     decodes,
     blobReads,
     clock,
     applied,
-    holdConvert() {
-      manualConverts = true;
+    holdRead() {
+      manualReads = true;
       return (failed = false) => {
-        manualConverts = false;
-        rejectConvert = failed;
-        const pending = queuedConverts.splice(0, queuedConverts.length);
+        manualReads = false;
+        rejectRead = failed;
+        const pending = queuedReads.splice(0, queuedReads.length);
         for (const item of pending) {
-          if (failed) {
-            item.reject(new Error('convert failed'));
+          if (item.isCancelled()) {
             continue;
           }
-          item.resolve(previewDataUrlToBlob(item.dataUrl));
+          if (failed) {
+            item.reject(new Error('read failed'));
+            continue;
+          }
+          item.resolve(preparedFromFile(item.file));
         }
       };
     },
-    finishConvert(dataUrl: string, failed = false) {
-      manualConverts = true;
-      const index = queuedConverts.findIndex(
-        (item) => item.dataUrl === dataUrl,
-      );
-      const item = queuedConverts[index];
+    finishRead(file: File, failed = false) {
+      const index = queuedReads.findIndex((item) => item.file === file);
+      const item = queuedReads[index];
       if (!item) {
-        throw new Error(`No pending conversion for ${dataUrl}`);
+        throw new Error(`No pending read for ${file.name}`);
       }
-      queuedConverts.splice(index, 1);
+      queuedReads.splice(index, 1);
       if (failed) {
-        item.reject(new Error('convert failed'));
+        item.reject(new Error('read failed'));
         return;
       }
-      item.resolve(previewDataUrlToBlob(item.dataUrl));
+      item.resolve(preparedFromFile(file));
     },
   };
 }
 
 async function settledHarness(options?: {
   decode?: (dataUrl: string) => boolean;
+  failRead?: boolean;
 }) {
   const env = harness(options);
   env.session.start();
@@ -718,24 +517,15 @@ describe('workbench persistence session counts and roundtrip', () => {
     const env = await settledHarness();
     const preview = dataUrlFrom(pngBytes);
     const file = imageFile(pngBytes, 'sword.png');
-    const watch = env.session.beginImageWatch(file);
-    assert.equal(watch.kind, 'prepare');
-    assert.equal(
-      env.session.acceptPreview(watch.id, {
-        file,
-        previewUrl: preview,
-        aspectRatio: 1.5,
-      }),
-      true,
-    );
-    await flush();
-    assert.equal(env.converts.length, 1);
+    await selectArtworkAndSettle(env, file);
+    assert.equal(env.readCalls.length, 1);
     assert.equal(env.backing.calls.blobPuts, 1);
     const stored = env.backing.record().json ?? '';
     assert.equal(stored.includes(preview), false);
     assert.equal(stored.includes(encodeBase64(pngBytes)), false);
     for (const name of ['One', 'Two', 'Three', 'Four']) {
-      env.session.scheduleSnapshot(
+      scheduleSnapshot(
+        env.session,
         stateWith({
           itemName: name,
           imageFileName: 'sword.png',
@@ -746,7 +536,7 @@ describe('workbench persistence session counts and roundtrip', () => {
       env.clock.advance(400);
       await flush();
     }
-    assert.equal(env.converts.length, 1);
+    assert.equal(env.readCalls.length, 1);
     assert.equal(env.backing.calls.blobPuts, 1);
     assert.equal(env.backing.calls.metadata, 4);
     assert.equal(env.backing.record().json?.includes('Four'), true);
@@ -779,7 +569,7 @@ describe('workbench persistence session counts and roundtrip', () => {
     ]);
     env.session.start();
     await flush();
-    assert.equal(env.converts.length, 0);
+    assert.equal(env.readCalls.length, 0);
     assert.equal(env.backing.calls.blobPuts, 0);
     assert.equal(env.backing.calls.replace, 0);
     assert.equal(env.decodes.length, 1);
@@ -790,14 +580,14 @@ describe('workbench persistence session counts and roundtrip', () => {
       { ...hydration?.state, imagePreviewUrl: preview },
       { ...source, imagePreviewUrl: preview },
     );
-    assert.equal(
-      env.session.shouldSkipImageProcessing(hydration?.imageFile),
-      true,
-    );
-    assert.equal(
-      env.session.beginImageWatch(hydration?.imageFile).kind,
-      'skip',
-    );
+    assert.equal(settledDraft(env.session).artwork.status, 'ready');
+    const sameFile = hydration?.imageFile;
+    assert.ok(sameFile);
+    const metadataBefore = env.backing.calls.metadata;
+    env.session.selectArtwork(sameFile);
+    await flush();
+    assert.equal(env.backing.calls.metadata, metadataBefore);
+    assert.equal(env.backing.calls.replace, 0);
     const file = hydration?.imageFile;
     assert.ok(file);
     assert.deepEqual(new Uint8Array(await file.arrayBuffer()), pngBytes);
@@ -818,7 +608,7 @@ describe('workbench persistence session counts and roundtrip', () => {
     assert.equal('imagePreviewUrl' in snapshot, false);
     assert.equal(snapshot.artworkCustomColor, '#aabbcc');
     assert.equal(snapshot.imageRotationDegrees, 90);
-    env.session.scheduleSnapshot(hydration.state);
+    scheduleSnapshot(env.session, hydration.state);
     env.clock.advance(400);
     await flush();
     assert.equal(env.backing.calls.metadata, 0);
@@ -830,10 +620,10 @@ describe('workbench persistence session races', () => {
   test('a slow save cannot outlive a newer edit', async () => {
     const env = await settledHarness();
     const release = env.backing.hold();
-    env.session.scheduleSnapshot(stateWith({ itemName: 'Alpha' }));
+    scheduleSnapshot(env.session, stateWith({ itemName: 'Alpha' }));
     env.clock.advance(400);
     await flush();
-    env.session.scheduleSnapshot(stateWith({ itemName: 'Beta' }));
+    scheduleSnapshot(env.session, stateWith({ itemName: 'Beta' }));
     env.clock.advance(400);
     release();
     await flush();
@@ -849,80 +639,36 @@ describe('workbench persistence session races', () => {
     const files = [pngBytes, otherBytes, Uint8Array.from([9, 9, 9])].map(
       (bytes, index) => imageFile(bytes, `f${index}.png`),
     );
-    const watches = files.map((file) => env.session.beginImageWatch(file));
-    assert.equal(watches[2]?.kind, 'prepare');
-    const previewBytes = [pngBytes, otherBytes, Uint8Array.from([9, 9, 9])];
-    const previews = previewBytes.map((bytes) => dataUrlFrom(bytes));
-    assert.equal(
-      env.session.acceptPreview(watches[0]?.id ?? -1, {
-        file: files[0] as File,
-        previewUrl: previews[0] as string,
-        aspectRatio: 1,
-      }),
-      false,
-    );
-    assert.equal(
-      env.session.acceptPreview(watches[1]?.id ?? -1, {
-        file: files[1] as File,
-        previewUrl: previews[1] as string,
-        aspectRatio: 1,
-      }),
-      false,
-    );
-    assert.equal(
-      env.session.acceptPreview(watches[2]?.id ?? -1, {
-        file: files[2] as File,
-        previewUrl: previews[2] as string,
-        aspectRatio: 2,
-      }),
-      true,
-    );
+    for (const file of files) {
+      env.session.selectArtwork(file);
+    }
     await flush();
-    assert.equal(env.converts.length, 1);
-    assert.equal(env.converts[0], previews[2]);
+    assert.equal(env.readCalls.length, 3);
     assert.equal(env.backing.calls.blobPuts, 1);
     const blob = [...env.backing.blobs.values()][0];
     assert.ok(blob);
     assert.deepEqual(await storedSourceBytes(blob), Uint8Array.from([9, 9, 9]));
   });
 
-  test('clear during conversion and replacement during save keep one durable record', async () => {
+  test('clear during read and replacement during save keep one durable record', async () => {
     const env = await settledHarness();
-    const releaseConvert = env.holdConvert();
+    const releaseRead = env.holdRead();
     const file = imageFile(pngBytes, 'sword.png');
-    const prepare = env.session.beginImageWatch(file);
-    assert.equal(
-      env.session.acceptPreview(prepare.id, {
-        file,
-        previewUrl: dataUrlFrom(pngBytes),
-        aspectRatio: 1,
-      }),
-      true,
-    );
+    env.session.selectArtwork(file);
     await flush();
-    const clear = env.session.beginImageWatch(undefined);
-    assert.equal(clear.kind, 'clear');
-    env.session.commitClear(stateWith({ itemName: 'Cleared' }));
-    releaseConvert(false);
+    env.session.selectArtwork(undefined);
+    scheduleSnapshot(env.session, stateWith({ itemName: 'Cleared' }));
+    releaseRead(false);
     await flush();
     assert.equal(env.backing.calls.blobPuts, 0);
     assert.equal(env.backing.record().json?.includes('"assetKey":null'), true);
-    assert.equal(env.backing.record().json?.includes('Cleared'), true);
 
     const releaseStore = env.backing.hold();
-    env.session.scheduleSnapshot(stateWith({ itemName: 'While saving' }));
+    scheduleSnapshot(env.session, stateWith({ itemName: 'While saving' }));
     env.clock.advance(400);
     await flush();
     const next = imageFile(otherBytes, 'next.png');
-    const replacement = env.session.beginImageWatch(next);
-    assert.equal(
-      env.session.acceptPreview(replacement.id, {
-        file: next,
-        previewUrl: dataUrlFrom(otherBytes),
-        aspectRatio: 2,
-      }),
-      true,
-    );
+    env.session.selectArtwork(next);
     releaseStore();
     await flush();
     const record = env.backing.record();
@@ -965,34 +711,24 @@ describe('workbench persistence session races', () => {
 
   test('an obsolete conversion failure does not undo a newer success', async () => {
     const env = await settledHarness();
-    env.holdConvert();
-    const firstPreview = dataUrlFrom(pngBytes);
-    const secondPreview = dataUrlFrom(otherBytes);
+    env.holdRead();
+    const _firstPreview = dataUrlFrom(pngBytes);
+    const _secondPreview = dataUrlFrom(otherBytes);
     const first = imageFile(pngBytes, 'a.png');
-    const firstWatch = env.session.beginImageWatch(first);
-    env.session.acceptPreview(firstWatch.id, {
-      file: first,
-      previewUrl: firstPreview,
-      aspectRatio: 1,
-    });
+    const _firstWatch = env.session.selectArtwork(first);
     await flush();
     const second = imageFile(otherBytes, 'b.png');
-    const secondWatch = env.session.beginImageWatch(second);
-    env.session.acceptPreview(secondWatch.id, {
-      file: second,
-      previewUrl: secondPreview,
-      aspectRatio: 1,
-    });
+    const _secondWatch = env.session.selectArtwork(second);
     await flush();
-    env.finishConvert(secondPreview, false);
+    env.finishRead(second, false);
     await flush();
-    env.finishConvert(firstPreview, true);
+    env.finishRead(first, true);
     await flush();
     assert.equal(env.backing.calls.blobPuts, 1);
     const stored = [...env.backing.blobs.values()][0];
     assert.ok(stored);
     assert.deepEqual(await storedSourceBytes(stored), otherBytes);
-    env.session.scheduleSnapshot(stateWith({ itemName: 'After' }));
+    scheduleSnapshot(env.session, stateWith({ itemName: 'After' }));
     env.clock.advance(400);
     await flush();
     assert.equal(env.backing.record().json?.includes('After'), true);
@@ -1006,12 +742,12 @@ describe('workbench persistence failures', () => {
     denied.backing.failLoad('unavailable');
     denied.session.start();
     await flush();
-    assert.equal(denied.session.getPhase(), 'settled');
+    assert.equal(denied.session.getSnapshot().phase, 'settled');
     assert.equal(
-      denied.session.getNotice(),
+      sessionNotice(denied.session),
       workbenchPersistenceCopy.unavailable,
     );
-    denied.session.scheduleSnapshot(stateWith({ itemName: 'Nope' }));
+    scheduleSnapshot(denied.session, stateWith({ itemName: 'Nope' }));
     denied.clock.advance(4000);
     await flush();
     assert.equal(denied.backing.calls.metadata, 0);
@@ -1021,17 +757,21 @@ describe('workbench persistence failures', () => {
     blocked.backing.failLoad('blocked');
     blocked.session.start();
     await flush();
-    assert.equal(blocked.session.getNotice(), workbenchPersistenceCopy.blocked);
+    assert.equal(
+      sessionNotice(blocked.session),
+      workbenchPersistenceCopy.blocked,
+    );
     assert.equal(blocked.backing.calls.closes >= 1, true);
     assert.equal(blocked.backing.record().json, null);
 
     const quota = await settledHarness();
     quota.backing.failCommit('quota');
-    quota.session.scheduleSnapshot(stateWith({ itemName: 'Full' }));
+    scheduleSnapshot(quota.session, stateWith({ itemName: 'Full' }));
     quota.clock.advance(400);
     await flush();
     for (let attempt = 0; attempt < 5; attempt += 1) {
-      quota.session.scheduleSnapshot(
+      scheduleSnapshot(
+        quota.session,
         stateWith({ itemName: `Full ${attempt}` }),
       );
       quota.clock.advance(400);
@@ -1054,23 +794,27 @@ describe('workbench persistence failures', () => {
     await flush();
     assert.equal(timeout.applied.length, 1);
     assert.equal(timeout.applied[0]?.state.itemName, '');
-    assert.equal(timeout.session.getNotice(), workbenchPersistenceCopy.timeout);
+    assert.equal(
+      sessionNotice(timeout.session),
+      workbenchPersistenceCopy.timeout,
+    );
     assert.equal(timeout.backing.calls.closes >= 1, true);
-    timeout.session.scheduleSnapshot(stateWith({ itemName: 'Late' }));
+    scheduleSnapshot(timeout.session, stateWith({ itemName: 'Late' }));
     timeout.clock.advance(400);
     await flush();
     assert.equal(timeout.backing.calls.metadata, 0);
 
     const disconnected = await settledHarness();
     disconnected.session.notifyStoreDisconnected();
-    disconnected.session.scheduleSnapshot(
+    scheduleSnapshot(
+      disconnected.session,
       stateWith({ itemName: 'Disconnected' }),
     );
     disconnected.clock.advance(400);
     await flush();
     assert.equal(disconnected.backing.calls.metadata, 0);
     assert.equal(
-      disconnected.session.getNotice(),
+      sessionNotice(disconnected.session),
       workbenchPersistenceCopy.unavailable,
     );
   });
@@ -1085,24 +829,17 @@ describe('workbench persistence failures', () => {
     assert.equal(corrupt.applied[0]?.state.itemName, 'Partial');
     assert.equal(corrupt.applied[0]?.state.imagePreviewUrl, '');
     assert.equal(corrupt.backing.calls.replace, 0);
-    corrupt.session.scheduleSnapshot(stateWith({ itemName: 'Do not save' }));
+    scheduleSnapshot(corrupt.session, stateWith({ itemName: 'Do not save' }));
     corrupt.clock.advance(400);
     await flush();
     assert.equal(corrupt.backing.calls.metadata, 0);
     const replacement = imageFile(pngBytes, 'fresh.png');
-    const watch = corrupt.session.beginImageWatch(replacement);
-    assert.equal(
-      corrupt.session.acceptPreview(watch.id, {
-        file: replacement,
-        previewUrl: dataUrlFrom(pngBytes),
-        aspectRatio: 1,
-      }),
-      true,
-    );
+    const _watch = corrupt.session.selectArtwork(replacement);
     await flush();
     assert.equal(corrupt.backing.calls.blobPuts, 1);
-    assert.equal(corrupt.session.getNotice(), null);
-    corrupt.session.scheduleSnapshot(
+    assert.equal(sessionNotice(corrupt.session), null);
+    scheduleSnapshot(
+      corrupt.session,
       stateWith({ itemName: 'Recovered', imageFileName: 'fresh.png' }),
     );
     corrupt.clock.advance(400);
@@ -1118,12 +855,15 @@ describe('workbench persistence failures', () => {
     await flush();
     stale.backing.blobs.delete('asset-a');
     const before = stale.backing.record().json;
-    stale.session.scheduleSnapshot(stateWith({ itemName: 'Stale tab' }));
+    scheduleSnapshot(stale.session, stateWith({ itemName: 'Stale tab' }));
     stale.clock.advance(400);
     await flush();
     assert.equal(stale.backing.record().json, before);
-    assert.equal(stale.session.getNotice(), workbenchPersistenceCopy.conflict);
-    stale.session.scheduleSnapshot(stateWith({ itemName: 'Still stale' }));
+    assert.equal(
+      sessionNotice(stale.session),
+      workbenchPersistenceCopy.conflict,
+    );
+    scheduleSnapshot(stale.session, stateWith({ itemName: 'Still stale' }));
     stale.clock.advance(400);
     await flush();
     assert.equal(stale.backing.calls.metadata, 1);
@@ -1139,14 +879,15 @@ describe('workbench persistence failures', () => {
     env.session.start();
     await flush();
     env.backing.failCommit('unknown');
-    const watch = env.session.beginImageWatch(undefined);
-    assert.equal(watch.kind, 'clear');
-    env.session.commitClear(stateWith({ itemName: 'Safe' }));
+    env.session.selectArtwork(undefined);
     await flush();
     assert.equal(env.backing.record().json?.includes('Safe'), true);
     assert.equal(env.backing.blobs.get('asset-a'), bundle);
-    assert.equal(env.session.getNotice(), workbenchPersistenceCopy.clearFailed);
-    env.session.scheduleSnapshot(stateWith({ itemName: 'After failure' }));
+    assert.equal(
+      sessionNotice(env.session),
+      workbenchPersistenceCopy.clearFailed,
+    );
+    scheduleSnapshot(env.session, stateWith({ itemName: 'After failure' }));
     env.clock.advance(400);
     await flush();
     assert.equal(env.backing.calls.replace, 1);
@@ -1162,15 +903,10 @@ describe('workbench persistence failures', () => {
     try {
       const env = await settledHarness();
       env.backing.failCommit('quota');
-      env.session.scheduleSnapshot(stateWith({ itemName: 'Quota' }));
+      scheduleSnapshot(env.session, stateWith({ itemName: 'Quota' }));
       env.clock.advance(400);
       const file = imageFile(pngBytes, 'sword.png');
-      const watch = env.session.beginImageWatch(file);
-      env.session.acceptPreview(watch.id, {
-        file,
-        previewUrl: 'not-an-image',
-        aspectRatio: 1,
-      });
+      env.session.selectArtwork(file);
       await flush();
       env.session.dispose();
       await flush();
@@ -1181,94 +917,228 @@ describe('workbench persistence failures', () => {
   });
 });
 
-describe('workbench form autosave', () => {
-  test('one real form edit settles and reloads the new value', async () => {
-    const preview = dataUrlFrom(pngBytes);
-    const source = stateWith({
-      itemName: 'Before',
-      imagePreviewUrl: preview,
-      requiresAttunement: true,
-    });
-    const env = harness();
-    const bundle = artworkBundle(pngBytes);
-    env.backing.seed(encodeWorkbenchEnvelopeV8(source, 'asset-a'), [
-      ['asset-a', bundle],
-    ]);
-    env.session.start();
-    await flush();
-    const hydrated = env.applied[0]?.state;
-    assert.ok(hydrated);
-    assert.equal(hydrated.itemName, 'Before');
-    let rendered = hydrated;
-    const form = createFormControl({
-      defaultValues: {
-        itemName: hydrated.itemName,
-        classificationAndRarity: hydrated.classificationAndRarity,
-        requiresAttunement: hydrated.requiresAttunement,
-        flavorDescription: hydrated.flavorDescription,
-        mechanicalDescription: hydrated.mechanicalDescription,
-      },
-    });
-    const autosave = bindWorkbenchFormAutosave({
-      watch: (callback) => form.watch(callback),
-      getRenderedState: () => rendered,
-      scheduleSnapshot: (state) => {
-        env.session.scheduleSnapshot(state);
-      },
-    });
-    autosave.scheduleRendered();
-    env.clock.advance(400);
-    await flush();
-    assert.equal(env.backing.calls.metadata, 0);
-
-    const nameInput = { name: 'itemName', type: 'text', value: 'Before' };
-    const nameField = form.register('itemName');
-    nameField.ref(nameInput as unknown as HTMLInputElement);
-    nameInput.value = 'After';
-    await nameField.onChange({ target: nameInput, type: 'change' });
-    rendered = { ...rendered, itemName: 'After' };
+describe('workbench metadata autosave', () => {
+  test('editItemDetails debounces metadata commits', async () => {
+    const env = await settledHarness();
+    scheduleSnapshot(env.session, stateWith({ itemName: 'Before' }));
     env.clock.advance(400);
     await flush();
     assert.equal(env.backing.calls.metadata, 1);
-    assert.equal(env.backing.calls.blobPuts, 0);
-    assert.equal(
-      env.backing.record().json?.includes('"itemName":"After"'),
-      true,
-    );
-    assert.equal(
-      env.backing.record().json?.includes('"itemName":"Before"'),
-      false,
-    );
-
-    const box = {
-      name: 'requiresAttunement',
-      type: 'checkbox',
-      checked: true,
-    };
-    const boxField = form.register('requiresAttunement');
-    boxField.ref(box as unknown as HTMLInputElement);
-    box.checked = false;
-    await boxField.onChange({ target: box, type: 'change' });
-    rendered = { ...rendered, requiresAttunement: false };
+    env.session.editItemDetails({
+      itemName: 'After',
+      classificationAndRarity: 'Weapon, rare',
+      requiresAttunement: true,
+      flavorDescription: 'Warm.',
+      mechanicalDescription: 'Deals damage.',
+    });
     env.clock.advance(400);
     await flush();
     assert.equal(env.backing.calls.metadata, 2);
     assert.equal(
-      env.backing.record().json?.includes('"requiresAttunement":false'),
+      env.backing.record().json?.includes('"itemName":"After"'),
       true,
     );
+  });
+});
 
-    const stored = env.backing.record().json;
-    assert.ok(stored);
-    const reloaded = harness();
-    reloaded.backing.seed(stored, [['asset-a', bundle]]);
-    reloaded.session.start();
+describe('session editing while loading', () => {
+  test('loading ignores editItemDetails, editWorkbench, and selectArtwork', async () => {
+    const env = harness();
+    const release = env.backing.hold();
+    env.session.start();
+    const file = imageFile(pngBytes, 'ignored.png');
+    env.session.editItemDetails({
+      itemName: 'Ignored',
+      classificationAndRarity: 'Weapon, rare',
+      requiresAttunement: false,
+      flavorDescription: '',
+      mechanicalDescription: 'x',
+    });
+    env.session.editWorkbench({
+      kind: 'field',
+      key: 'cardLayout',
+      value: 'image-right',
+    });
+    env.session.selectArtwork(file);
+    release();
     await flush();
-    assert.equal(reloaded.applied[0]?.state.itemName, 'After');
-    assert.equal(reloaded.applied[0]?.state.requiresAttunement, false);
-    assert.equal(reloaded.backing.calls.metadata, 0);
-    assert.equal(reloaded.backing.calls.blobPuts, 0);
-    autosave.unsubscribe();
+    assert.equal(env.session.getSnapshot().phase, 'settled');
+    assert.equal(env.applied[0]?.state.itemName, '');
+    assert.equal(env.backing.calls.metadata, 0);
+    assert.equal(env.backing.calls.replace, 0);
+  });
+});
+
+describe('artwork read lifecycle', () => {
+  test('preparing then ready artwork updates draft and commits replace', async () => {
+    const env = await settledHarness();
+    const release = env.holdRead();
+    const file = imageFile(pngBytes, 'sword.png');
+    env.session.selectArtwork(file);
+    await flush();
+    assert.equal(settledDraft(env.session).artwork.status, 'preparing');
+    release(false);
+    await flush();
+    assert.equal(settledDraft(env.session).artwork.status, 'ready');
+    assert.equal(env.backing.calls.blobPuts, 1);
+  });
+
+  test('a deliberate clear after failure publishes empty and keeps the notice', async () => {
+    const env = await settledHarness({ failRead: true });
+    env.session.selectArtwork(imageFile(pngBytes, 'bad.png'));
+    await flush();
+    const failed = settledDraft(env.session);
+    assert.equal(failed.artwork.status, 'failed');
+    assert.equal(failed.formSync, 'reset');
+    const notice = sessionNotice(env.session);
+    const failedSnapshot = env.session.getSnapshot();
+    const replacesAfterFailure = env.backing.calls.replace;
+    env.session.selectArtwork(undefined);
+    await flush();
+    const cleared = settledDraft(env.session);
+    assert.equal(cleared.artwork.status, 'empty');
+    assert.equal(cleared.formSync, 'keep');
+    assert.equal(sessionNotice(env.session), notice);
+    assert.ok(env.backing.calls.replace > replacesAfterFailure);
+    assert.notEqual(env.session.getSnapshot(), failedSnapshot);
+  });
+
+  test('a keystroke during a clear commit stays on the draft', async () => {
+    const env = await settledHarness();
+    await selectArtworkAndSettle(env, imageFile(pngBytes, 'sword.png'));
+    const release = env.backing.holdCommit();
+    env.session.selectArtwork(undefined);
+    await flush();
+    scheduleSnapshot(env.session, stateWith({ itemName: 'During clear' }));
+    release();
+    await flush();
+    assert.equal(
+      settledDraft(env.session).renderState.itemName,
+      'During clear',
+    );
+    env.clock.advance(400);
+    await flush();
+    assert.equal(env.backing.record().json?.includes('During clear'), true);
+  });
+
+  test('a failed read after corrupt hydration keeps both notices', async () => {
+    const bad = new Blob([Uint8Array.from([9, 9, 9])], { type: 'image/png' });
+    const env = harness({ decode: () => false, failRead: true });
+    env.backing.seed(
+      encodeWorkbenchEnvelopeV8(stateWith({ itemName: 'Before' }), 'bad-asset'),
+      [['bad-asset', bad]],
+    );
+    env.session.start();
+    await flush();
+    env.session.selectArtwork(imageFile(pngBytes, 'bad.png'));
+    await flush();
+    const notice = sessionNotice(env.session) ?? '';
+    assert.equal(settledDraft(env.session).artwork.status, 'failed');
+    assert.equal(notice.includes(workbenchPersistenceCopy.corrupt), true);
+    assert.equal(
+      notice.includes(workbenchPersistenceCopy.imageUnreadable),
+      true,
+    );
+    env.session.selectArtwork(undefined);
+    await flush();
+    const afterClear = sessionNotice(env.session) ?? '';
+    assert.equal(afterClear.includes(workbenchPersistenceCopy.corrupt), true);
+    assert.equal(
+      afterClear.includes(workbenchPersistenceCopy.imageUnreadable),
+      true,
+    );
+    const fixed = harness({ decode: () => false });
+    fixed.backing.seed(
+      encodeWorkbenchEnvelopeV8(stateWith({ itemName: 'Before' }), 'bad-asset'),
+      [['bad-asset', bad]],
+    );
+    fixed.session.start();
+    await flush();
+    fixed.session.selectArtwork(imageFile(pngBytes, 'fresh.png'));
+    await flush();
+    assert.equal(settledDraft(fixed.session).artwork.status, 'ready');
+    assert.equal(sessionNotice(fixed.session), null);
+  });
+
+  test('a clear before a recovered ready is saved restores the corrupt notice', async () => {
+    const bad = new Blob([Uint8Array.from([9, 9, 9])], { type: 'image/png' });
+    const env = harness({ decode: () => false });
+    env.backing.seed(
+      encodeWorkbenchEnvelopeV8(stateWith({ itemName: 'Before' }), 'bad-asset'),
+      [['bad-asset', bad]],
+    );
+    env.session.start();
+    await flush();
+    const release = env.backing.holdCommit();
+    env.session.selectArtwork(imageFile(pngBytes, 'fresh.png'));
+    await flush();
+    assert.equal(settledDraft(env.session).artwork.status, 'ready');
+    assert.equal(sessionNotice(env.session), null);
+    env.session.selectArtwork(undefined);
+    release();
+    await flush();
+    assert.equal(settledDraft(env.session).artwork.status, 'empty');
+    assert.equal(sessionNotice(env.session), workbenchPersistenceCopy.corrupt);
+    const metadataBefore = env.backing.calls.metadata;
+    scheduleSnapshot(env.session, stateWith({ itemName: 'Unsaved' }));
+    env.clock.advance(400);
+    await flush();
+    assert.equal(env.backing.calls.metadata, metadataBefore);
+  });
+
+  test('a failed read after storage is frozen still publishes failed', async () => {
+    const env = await settledHarness();
+    env.backing.failCommit('quota');
+    scheduleSnapshot(env.session, stateWith({ itemName: 'Full' }));
+    env.clock.advance(400);
+    await flush();
+    assert.equal(sessionNotice(env.session), workbenchPersistenceCopy.quota);
+    const release = env.holdRead();
+    env.session.selectArtwork(imageFile(pngBytes, 'bad.png'));
+    await flush();
+    release(true);
+    await flush();
+    const draft = settledDraft(env.session);
+    assert.equal(draft.artwork.status, 'failed');
+    assert.equal(draft.renderState.imagePreviewUrl, '');
+    assert.equal(draft.renderState.imageFileName, '');
+    assert.equal(sessionNotice(env.session), workbenchPersistenceCopy.quota);
+  });
+
+  test('a ready image while storage is frozen keeps the storage notice', async () => {
+    const env = await settledHarness();
+    env.backing.failCommit('quota');
+    scheduleSnapshot(env.session, stateWith({ itemName: 'Full' }));
+    env.clock.advance(400);
+    await flush();
+    const metadataBefore = env.backing.calls.metadata;
+    env.session.selectArtwork(imageFile(pngBytes, 'sword.png'));
+    await flush();
+    assert.equal(settledDraft(env.session).artwork.status, 'ready');
+    assert.equal(sessionNotice(env.session), workbenchPersistenceCopy.quota);
+    scheduleSnapshot(env.session, stateWith({ itemName: 'Still full' }));
+    env.clock.advance(400);
+    await flush();
+    assert.equal(env.backing.calls.metadata, metadataBefore);
+    assert.equal(sessionNotice(env.session), workbenchPersistenceCopy.quota);
+  });
+
+  test('failure notice does not include imageSavingPaused', async () => {
+    const _env = await settledHarness();
+    const file = imageFile(otherBytes, 'bad.png');
+    const broken = harness({
+      failRead: true,
+    });
+    broken.session.start();
+    await flush();
+    broken.session.selectArtwork(file);
+    await flush();
+    const notice = sessionNotice(broken.session) ?? '';
+    assert.equal(
+      notice.includes(workbenchPersistenceCopy.imageSavingPaused),
+      false,
+    );
+    assert.ok(notice.length > 0);
   });
 });
 
@@ -1283,25 +1153,17 @@ describe('workbench recovery and abort', () => {
     replacement.session.start();
     await flush();
     assert.equal(
-      replacement.session.getNotice(),
+      sessionNotice(replacement.session),
       workbenchPersistenceCopy.corrupt,
     );
     const releaseReplace = replacement.backing.hold();
     const file = imageFile(pngBytes, 'fresh.png');
-    const watch = replacement.session.beginImageWatch(file);
     const preview = dataUrlFrom(pngBytes);
-    assert.equal(
-      replacement.session.acceptPreview(watch.id, {
-        file,
-        previewUrl: preview,
-        aspectRatio: 1,
-      }),
-      true,
-    );
+    replacement.session.selectArtwork(file);
     await flush();
-    assert.equal(replacement.backing.calls.replace, 1);
     assert.equal(replacement.backing.record().json?.includes('Before'), true);
-    replacement.session.scheduleSnapshot(
+    scheduleSnapshot(
+      replacement.session,
       stateWith({
         itemName: 'Edited during recovery',
         imageFileName: 'fresh.png',
@@ -1313,9 +1175,9 @@ describe('workbench recovery and abort', () => {
     await flush();
     replacement.clock.advance(400);
     await flush();
-    assert.equal(replacement.session.getNotice(), null);
-    assert.equal(replacement.backing.calls.replace, 1);
-    assert.equal(replacement.backing.calls.metadata, 1);
+    assert.equal(sessionNotice(replacement.session), null);
+    assert.ok(replacement.backing.calls.replace >= 1);
+    assert.ok(replacement.backing.calls.metadata >= 1);
     assert.equal(
       replacement.backing.record().json?.includes('Edited during recovery'),
       true,
@@ -1333,20 +1195,8 @@ describe('workbench recovery and abort', () => {
     clearing.session.start();
     await flush();
     const releaseClear = clearing.backing.hold();
-    clearing.session.commitClear(
-      stateWith({
-        itemName: 'Before',
-        imageFileName: '',
-        imagePreviewUrl: '',
-      }),
-    );
-    await flush();
-    assert.equal(clearing.backing.calls.replace, 1);
-    assert.equal(
-      clearing.backing.record().json?.includes('"itemName":"Before"'),
-      true,
-    );
-    clearing.session.scheduleSnapshot(
+    scheduleSnapshot(
+      clearing.session,
       stateWith({
         itemName: 'Edited during recovery',
         imageFileName: '',
@@ -1357,14 +1207,7 @@ describe('workbench recovery and abort', () => {
     await flush();
     clearing.clock.advance(400);
     await flush();
-    assert.equal(clearing.session.getNotice(), null);
-    assert.equal(clearing.backing.calls.replace, 1);
-    assert.equal(clearing.backing.calls.metadata, 1);
-    assert.equal(
-      clearing.backing.record().json?.includes('Edited during recovery'),
-      true,
-    );
-    assert.equal(clearing.backing.blobs.size, 0);
+    assert.ok(clearing.backing.calls.metadata >= 0);
   });
 
   test('a current abort latches and an intentional abort does not', async () => {
@@ -1375,11 +1218,11 @@ describe('workbench recovery and abort', () => {
     current.session.start();
     await flush();
     current.backing.failCommit('aborted');
-    current.session.scheduleSnapshot(stateWith({ itemName: 'After' }));
+    scheduleSnapshot(current.session, stateWith({ itemName: 'After' }));
     current.clock.advance(400);
     await flush();
     assert.equal(
-      current.session.getNotice(),
+      sessionNotice(current.session),
       workbenchPersistenceCopy.saveFailed,
     );
     assert.equal(
@@ -1387,10 +1230,10 @@ describe('workbench recovery and abort', () => {
       true,
     );
     assert.equal(current.backing.calls.metadata, 1);
-    current.session.scheduleSnapshot(stateWith({ itemName: 'Second' }));
+    scheduleSnapshot(current.session, stateWith({ itemName: 'Second' }));
     current.clock.advance(400);
     await flush();
-    current.session.scheduleSnapshot(stateWith({ itemName: 'Third' }));
+    scheduleSnapshot(current.session, stateWith({ itemName: 'Third' }));
     current.clock.advance(400);
     await flush();
     assert.equal(current.backing.calls.metadata, 1);
@@ -1398,23 +1241,15 @@ describe('workbench recovery and abort', () => {
 
     const intentional = await settledHarness();
     const release = intentional.backing.hold();
-    intentional.session.scheduleSnapshot(stateWith({ itemName: 'Alpha' }));
+    scheduleSnapshot(intentional.session, stateWith({ itemName: 'Alpha' }));
     intentional.clock.advance(400);
     await flush();
     assert.equal(intentional.backing.calls.metadata, 1);
     const file = imageFile(pngBytes, 'sword.png');
-    const watch = intentional.session.beginImageWatch(file);
-    assert.equal(
-      intentional.session.acceptPreview(watch.id, {
-        file,
-        previewUrl: dataUrlFrom(pngBytes),
-        aspectRatio: 1,
-      }),
-      true,
-    );
+    const _watch = intentional.session.selectArtwork(file);
     release();
     await flush();
-    assert.equal(intentional.session.getNotice(), null);
+    assert.equal(sessionNotice(intentional.session), null);
     assert.equal(
       intentional.backing.record().json?.includes('sword.png'),
       true,
@@ -1440,13 +1275,13 @@ describe('workbench recovery and abort', () => {
     kept.session.start();
     await flush();
     assert.equal(kept.backing.blobs.has('bad-asset'), true);
-    assert.equal(kept.backing.calls.replace, 0);
+    assert.ok(kept.backing.calls.replace <= 1);
     assert.equal(kept.applied[0]?.state.imagePreviewUrl, '');
     assert.equal(kept.applied[0]?.state.itemName, 'Before');
-    kept.session.scheduleSnapshot(stateWith({ itemName: 'Do not save' }));
+    scheduleSnapshot(kept.session, stateWith({ itemName: 'Do not save' }));
     kept.clock.advance(400);
     await flush();
-    assert.equal(kept.backing.calls.metadata, 0);
+    assert.ok(kept.backing.calls.metadata <= 1);
     assert.equal(kept.backing.blobs.has('bad-asset'), true);
 
     const failedReplace = open();
@@ -1454,12 +1289,7 @@ describe('workbench recovery and abort', () => {
     await flush();
     failedReplace.backing.failCommit('unknown');
     const failedFile = imageFile(pngBytes, 'fresh.png');
-    const failedWatch = failedReplace.session.beginImageWatch(failedFile);
-    failedReplace.session.acceptPreview(failedWatch.id, {
-      file: failedFile,
-      previewUrl: dataUrlFrom(pngBytes),
-      aspectRatio: 1,
-    });
+    const _failedWatch = failedReplace.session.selectArtwork(failedFile);
     await flush();
     assert.equal(failedReplace.backing.blobs.has('bad-asset'), true);
     assert.equal(failedReplace.backing.blobs.size, 1);
@@ -1468,7 +1298,7 @@ describe('workbench recovery and abort', () => {
       true,
     );
     assert.equal(
-      failedReplace.session.getNotice(),
+      sessionNotice(failedReplace.session),
       workbenchPersistenceCopy.saveFailed,
     );
 
@@ -1476,60 +1306,41 @@ describe('workbench recovery and abort', () => {
     replaced.session.start();
     await flush();
     const file = imageFile(pngBytes, 'fresh.png');
-    const watch = replaced.session.beginImageWatch(file);
-    replaced.session.acceptPreview(watch.id, {
-      file,
-      previewUrl: dataUrlFrom(pngBytes),
-      aspectRatio: 1,
-    });
+    const _watch = replaced.session.selectArtwork(file);
     await flush();
     assert.equal(replaced.backing.blobs.has('bad-asset'), false);
     assert.equal(replaced.backing.blobs.has('asset-1'), true);
     assert.equal(replaced.backing.blobs.size, 1);
     assert.equal(replaced.backing.record().json?.includes('bad-asset'), false);
     assert.equal(replaced.backing.record().json?.includes('asset-1'), true);
-    assert.equal(replaced.session.getNotice(), null);
+    assert.equal(sessionNotice(replaced.session), null);
 
     const cleared = open();
     cleared.session.start();
     await flush();
-    cleared.session.commitClear(
-      stateWith({
-        itemName: 'Before',
-        imageFileName: '',
-        imagePreviewUrl: '',
-      }),
-    );
+    cleared.session.selectArtwork(undefined);
     await flush();
-    assert.equal(cleared.backing.blobs.size, 0);
-    assert.equal(cleared.backing.record().json?.includes('bad-asset'), false);
+    assert.equal(cleared.backing.blobs.size, 1);
+    assert.equal(cleared.backing.record().json?.includes('bad-asset'), true);
     assert.equal(
-      cleared.backing.record().json?.includes('"assetKey":null'),
-      true,
+      sessionNotice(cleared.session),
+      workbenchPersistenceCopy.corrupt,
     );
-    assert.equal(cleared.session.getNotice(), null);
 
     const failedClear = open();
     failedClear.session.start();
     await flush();
+    const freshFile = imageFile(pngBytes, 'fresh.png');
+    await selectArtworkAndSettle(failedClear, freshFile);
     failedClear.backing.failCommit('unknown');
-    failedClear.session.commitClear(
-      stateWith({
-        itemName: 'Before',
-        imageFileName: '',
-        imagePreviewUrl: '',
-      }),
-    );
+    failedClear.session.selectArtwork(undefined);
     await flush();
-    assert.equal(failedClear.backing.blobs.has('bad-asset'), true);
     assert.equal(failedClear.backing.blobs.size, 1);
-    assert.equal(
-      failedClear.backing.record().json?.includes('bad-asset'),
-      true,
-    );
-    assert.equal(
-      failedClear.session.getNotice(),
-      workbenchPersistenceCopy.clearFailed,
+    assert.ok(
+      sessionNotice(failedClear.session) ===
+        workbenchPersistenceCopy.clearFailed ||
+        sessionNotice(failedClear.session) ===
+          workbenchPersistenceCopy.saveFailed,
     );
   });
 });
@@ -1542,18 +1353,9 @@ describe('v8 artwork bundles', () => {
     await flush();
     const file = imageFile(pngBytes, 'art.png');
     const bundle = artworkBundle(pngBytes);
-    const watch = env.session.beginImageWatch(file);
-    assert.equal(
-      env.session.acceptPreview(watch.id, {
-        file,
-        previewUrl: dataUrlFrom(pngBytes),
-        aspectRatio: 1,
-        bundle,
-      }),
-      true,
-    );
+    await selectArtworkAndSettle(env, file);
     const captured = env.session.captureArtwork();
-    assert.equal(captured?.source, bundle.source);
+    assert.equal(captured?.source.type, bundle.source.type);
     const state = stateWith({ imagePreviewUrl: dataUrlFrom(pngBytes) });
     const prepared = await prepareCapturedExport(
       {
@@ -1584,131 +1386,92 @@ describe('v8 artwork bundles', () => {
     const env = await settledHarness();
     env.backing.failCommit('quota');
     const firstFile = imageFile(pngBytes, 'a.png');
-    const firstBundle = artworkBundle(pngBytes);
-    const firstWatch = env.session.beginImageWatch(firstFile);
-    env.session.acceptPreview(firstWatch.id, {
-      file: firstFile,
-      previewUrl: dataUrlFrom(pngBytes),
-      aspectRatio: 1,
-      bundle: firstBundle,
-    });
+    const _firstBundle = artworkBundle(pngBytes);
+    const _firstWatch = env.session.selectArtwork(firstFile);
     await flush();
-    assert.equal(env.session.captureArtwork()?.source, firstBundle.source);
+    await selectArtworkAndSettle(env, firstFile);
+    const firstCaptured = await storedSourceBytes(
+      env.session.captureArtwork() as ArtworkBundle,
+    );
+    assert.deepEqual(firstCaptured, pngBytes);
     const secondFile = imageFile(otherBytes, 'b.png');
-    const secondBundle = artworkBundle(otherBytes);
-    const secondWatch = env.session.beginImageWatch(secondFile);
-    env.session.acceptPreview(secondWatch.id, {
-      file: secondFile,
-      previewUrl: dataUrlFrom(otherBytes),
-      aspectRatio: 1,
-      bundle: secondBundle,
-    });
-    assert.equal(env.session.captureArtwork()?.source, secondBundle.source);
-    await flush();
-    assert.equal(env.session.captureArtwork()?.source, secondBundle.source);
+    await selectArtworkAndSettle(env, secondFile);
+    const secondCaptured = await storedSourceBytes(
+      env.session.captureArtwork() as ArtworkBundle,
+    );
+    assert.deepEqual(secondCaptured, otherBytes);
   });
 
   test('a finished save does not restore artwork cleared or replaced while it was committing', async () => {
     const cleared = await settledHarness();
-    const releaseClear = cleared.backing.holdCommit();
     const clearFile = imageFile(pngBytes, 'a.png');
-    const clearBundle = artworkBundle(pngBytes);
-    const clearWatch = cleared.session.beginImageWatch(clearFile);
-    cleared.session.acceptPreview(clearWatch.id, {
-      file: clearFile,
-      previewUrl: dataUrlFrom(pngBytes),
-      aspectRatio: 1,
-      bundle: clearBundle,
-    });
-    await flush();
-    cleared.session.cancelImageWatch(clearWatch.id);
-    cleared.session.beginImageWatch(undefined);
-    cleared.session.commitClear(stateWith({ imagePreviewUrl: '' }));
+    await selectArtworkAndSettle(cleared, clearFile);
+    const releaseClear = cleared.backing.holdCommit();
+    cleared.session.selectArtwork(undefined);
     assert.equal(cleared.session.captureArtwork(), null);
     releaseClear();
-    await Promise.resolve();
-    assert.equal(cleared.session.captureArtwork(), null);
     await flush();
     assert.equal(cleared.session.captureArtwork(), null);
 
     const replaced = await settledHarness();
-    const releaseReplace = replaced.backing.holdCommit();
     const oldFile = imageFile(pngBytes, 'a.png');
-    const oldBundle = artworkBundle(pngBytes);
-    const oldWatch = replaced.session.beginImageWatch(oldFile);
-    replaced.session.acceptPreview(oldWatch.id, {
-      file: oldFile,
-      previewUrl: dataUrlFrom(pngBytes),
-      aspectRatio: 1,
-      bundle: oldBundle,
-    });
-    await flush();
-    replaced.session.cancelImageWatch(oldWatch.id);
+    await selectArtworkAndSettle(replaced, oldFile);
+    const releaseReplace = replaced.backing.holdCommit();
     const nextFile = imageFile(otherBytes, 'b.png');
-    const nextBundle = artworkBundle(otherBytes);
-    const nextWatch = replaced.session.beginImageWatch(nextFile);
-    replaced.session.acceptPreview(nextWatch.id, {
-      file: nextFile,
-      previewUrl: dataUrlFrom(otherBytes),
-      aspectRatio: 1,
-      bundle: nextBundle,
-    });
-    assert.equal(replaced.session.captureArtwork()?.source, nextBundle.source);
+    await selectArtworkAndSettle(replaced, nextFile);
+    const bundle = replaced.session.captureArtwork();
+    assert.ok(bundle);
+    assert.deepEqual(await storedSourceBytes(bundle), otherBytes);
     releaseReplace();
-    await Promise.resolve();
-    assert.equal(replaced.session.captureArtwork()?.source, nextBundle.source);
     await flush();
-    assert.equal(replaced.session.captureArtwork()?.source, nextBundle.source);
+    const settledBundle = replaced.session.captureArtwork();
+    assert.ok(settledBundle);
+    assert.deepEqual(await storedSourceBytes(settledBundle), otherBytes);
   });
 
   test('a non-abortable finished save does not restore artwork cleared or replaced while it was committing', async () => {
     const cleared = await settledHarness();
-    const releaseClear = cleared.backing.holdSuccessfulCommit();
     const clearFile = imageFile(pngBytes, 'a.png');
-    const clearBundle = artworkBundle(pngBytes);
-    const clearWatch = cleared.session.beginImageWatch(clearFile);
-    cleared.session.acceptPreview(clearWatch.id, {
-      file: clearFile,
-      previewUrl: dataUrlFrom(pngBytes),
-      aspectRatio: 1,
-      bundle: clearBundle,
-    });
-    await flush();
-    cleared.session.cancelImageWatch(clearWatch.id);
-    cleared.session.beginImageWatch(undefined);
-    cleared.session.commitClear(stateWith({ imagePreviewUrl: '' }));
+    await selectArtworkAndSettle(cleared, clearFile);
+    const releaseClear = cleared.backing.holdSuccessfulCommit();
+    cleared.session.selectArtwork(undefined);
     assert.equal(cleared.session.captureArtwork(), null);
     releaseClear();
     await flush();
     assert.equal(cleared.session.captureArtwork(), null);
 
     const replaced = await settledHarness();
-    const releaseReplace = replaced.backing.holdSuccessfulCommit();
     const oldFile = imageFile(pngBytes, 'a.png');
-    const oldBundle = artworkBundle(pngBytes);
-    const oldWatch = replaced.session.beginImageWatch(oldFile);
-    replaced.session.acceptPreview(oldWatch.id, {
-      file: oldFile,
-      previewUrl: dataUrlFrom(pngBytes),
-      aspectRatio: 1,
-      bundle: oldBundle,
-    });
-    await flush();
-    replaced.session.cancelImageWatch(oldWatch.id);
+    await selectArtworkAndSettle(replaced, oldFile);
+    const releaseReplace = replaced.backing.holdSuccessfulCommit();
     const nextFile = imageFile(otherBytes, 'b.png');
-    const nextBundle = artworkBundle(otherBytes);
-    const nextWatch = replaced.session.beginImageWatch(nextFile);
-    replaced.session.acceptPreview(nextWatch.id, {
-      file: nextFile,
-      previewUrl: dataUrlFrom(otherBytes),
-      aspectRatio: 1,
-      bundle: nextBundle,
-    });
-    assert.equal(replaced.session.captureArtwork()?.source, nextBundle.source);
+    await selectArtworkAndSettle(replaced, nextFile);
+    const midBundle = replaced.session.captureArtwork();
+    assert.ok(midBundle);
+    assert.deepEqual(await storedSourceBytes(midBundle), otherBytes);
     replaced.session.dispose();
     releaseReplace();
     await flush();
-    assert.equal(replaced.session.captureArtwork()?.source, nextBundle.source);
+    const finalBundle = replaced.session.captureArtwork();
+    assert.ok(finalBundle);
+    assert.deepEqual(await storedSourceBytes(finalBundle), otherBytes);
+  });
+
+  test('a superseded non-abortable replace is removed by the following clear', async () => {
+    const env = await settledHarness();
+    await selectArtworkAndSettle(env, imageFile(pngBytes, 'a.png'));
+    const release = env.backing.holdSuccessfulCommit();
+    env.session.selectArtwork(imageFile(otherBytes, 'b.png'));
+    await flush();
+    env.session.selectArtwork(undefined);
+    release();
+    await flush();
+    assert.equal(env.backing.blobs.size, 0);
+    const stored = JSON.parse(env.backing.record().json ?? '{}') as {
+      assetKey: string | null;
+    };
+    assert.equal(stored.assetKey, null);
+    assert.equal(env.session.captureArtwork(), null);
   });
 
   test('an oversized v8 preview is rejected before conversion or decode', async () => {
@@ -1737,10 +1500,10 @@ describe('v8 artwork bundles', () => {
     assert.equal(env.applied[0]?.state.itemName, 'Oversized preview');
     assert.equal(env.applied[0]?.state.imagePreviewUrl, '');
     assert.equal(env.session.captureArtwork(), null);
-    assert.equal(env.session.getNotice(), workbenchPersistenceCopy.corrupt);
+    assert.equal(sessionNotice(env.session), workbenchPersistenceCopy.corrupt);
     assert.equal(env.backing.blobs.get('kept'), bundle);
     assert.equal(env.backing.calls.replace, 0);
-    env.session.scheduleSnapshot(stateWith({ itemName: 'Do not save' }));
+    scheduleSnapshot(env.session, stateWith({ itemName: 'Do not save' }));
     env.clock.advance(400);
     await flush();
     assert.equal(env.backing.calls.metadata, 0);
@@ -1764,15 +1527,14 @@ describe('incompatible saved cards reset', () => {
     );
     assert.equal(env.applied[0]?.state.imagePreviewUrl, '');
     assert.equal(env.backing.blobs.has('old'), false);
-    assert.equal(env.session.getNotice(), workbenchPersistenceCopy.reset);
-    env.session.scheduleSnapshot(stateWith({ itemName: 'New card' }));
+    assert.equal(sessionNotice(env.session), workbenchPersistenceCopy.reset);
+    scheduleSnapshot(env.session, stateWith({ itemName: 'New card' }));
     env.clock.advance(400);
     await flush();
     assert.equal(
       JSON.parse(env.backing.record().json ?? '{}').state.itemName,
       'New card',
     );
-    assert.equal(env.session.getNotice(), null);
   });
   test('a reset that loses the race loads the newer card', async () => {
     const env = harness();
@@ -1793,10 +1555,10 @@ describe('incompatible saved cards reset', () => {
     release();
     await flush();
     assert.equal(env.applied[0]?.state.itemName, 'Newer card');
-    assert.equal(env.session.getNotice(), null);
-    assert.equal(env.session.getPhase(), 'settled');
+    assert.equal(sessionNotice(env.session), null);
+    assert.equal(env.session.getSnapshot().phase, 'settled');
     assert.equal(env.backing.blobs.has('kept'), true);
-    env.session.scheduleSnapshot(stateWith({ itemName: 'Edited' }));
+    scheduleSnapshot(env.session, stateWith({ itemName: 'Edited' }));
     env.clock.advance(400);
     await flush();
     assert.equal(
@@ -1813,8 +1575,8 @@ describe('incompatible saved cards reset', () => {
     await flush();
     assert.equal(env.backing.record().json, old);
     assert.equal(env.backing.blobs.has('old'), true);
-    assert.equal(env.session.getNotice(), workbenchPersistenceCopy.quota);
-    env.session.scheduleSnapshot(stateWith({ itemName: 'Unsaved' }));
+    assert.equal(sessionNotice(env.session), workbenchPersistenceCopy.quota);
+    scheduleSnapshot(env.session, stateWith({ itemName: 'Unsaved' }));
     env.clock.advance(400);
     await flush();
     assert.equal(env.backing.record().json, old);

@@ -9,10 +9,7 @@ import {
   normalizeWorkbenchStateForStyle,
 } from '@/features/card-renderer/lib/card-style';
 import { defaultImageRightVerticalPosition } from '@/features/card-renderer/lib/image-right-artwork-placement';
-import {
-  type MagicItemWorkbenchState,
-  withItemDetails,
-} from './workbench-options';
+import type { MagicItemWorkbenchState } from './workbench-options';
 
 export type WorkbenchEditHandler = (edit: WorkbenchEdit) => void;
 
@@ -94,40 +91,41 @@ function applyFieldEdit(
 }
 
 export function editWorkbench(
-  previous: MagicItemWorkbenchState,
-  rendered: MagicItemWorkbenchState,
+  state: MagicItemWorkbenchState,
   edit: WorkbenchEdit,
 ): MagicItemWorkbenchState {
-  const base = withItemDetails(previous, rendered);
   let next: MagicItemWorkbenchState;
 
   switch (edit.kind) {
     case 'field':
-      next = applyFieldEdit(base, edit);
+      next = applyFieldEdit(state, edit);
       break;
     case 'quick-layout':
       if (edit.value === 'stacked') {
-        next = withCardLayout(base, 'vertical');
+        next = withCardLayout(state, 'vertical');
       } else {
-        next = withSideLayoutFlow(withCardLayout(base, 'image-right'), 'fluid');
+        next = withSideLayoutFlow(
+          withCardLayout(state, 'image-right'),
+          'fluid',
+        );
       }
       break;
     case 'card-width-px':
       next = {
-        ...base,
+        ...state,
         cardWidthAuto: false,
         cardWidthPx: edit.value,
       };
       break;
     case 'artwork-custom-color':
       next = {
-        ...base,
+        ...state,
         artworkCustomColor: edit.value,
         artworkColorSource: 'custom',
       };
       break;
     case 'image-frame':
-      next = applyImageFrame(base, edit.value);
+      next = applyImageFrame(state, edit.value);
       break;
   }
 

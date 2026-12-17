@@ -455,9 +455,30 @@ async function openWorkbench(input: {
   const retryHold = deferred();
   let retryHeld = false;
   let listener: () => void = () => undefined;
+  let imageFileValue: File | undefined;
+  let revision = 0;
+  let renderState: Record<string, unknown> = {
+    ...input.defaults,
+    itemName: 'A',
+    imageFileName: 'a.jpg',
+    imagePreviewUrl: input.previewA,
+  };
+  const notify = () => {
+    revision += 1;
+    dirty = true;
+    listener();
+  };
   const session = {
     start() {
-      listener();
+      imageFileValue = input.fileA;
+      sawImage = true;
+      currentBundle = input.bundleA;
+      renderState = {
+        ...renderState,
+        imageFileName: input.fileA.name,
+        imagePreviewUrl: input.previewA,
+      };
+      notify();
     },
     dispose() {
       return undefined;
@@ -466,66 +487,95 @@ async function openWorkbench(input: {
       listener = next;
       return () => undefined;
     },
-    getNotice() {
-      return null;
+    getSnapshot() {
+      return {
+        phase: 'settled' as const,
+        draft: {
+          renderState: { ...renderState },
+          artwork:
+            imageFileValue === undefined
+              ? { status: 'empty' as const }
+              : {
+                  status: 'ready' as const,
+                  selectedFile: imageFileValue,
+                  logicalSize: { width: 48, height: 24 },
+                },
+          formSync: 'reset' as const,
+          revision,
+        },
+        notice: null,
+      };
     },
-    takeHydration() {
-      const pending = session.hydration;
-      session.hydration = null;
-      return pending;
+    editItemDetails(details: Record<string, unknown>) {
+      renderState = { ...renderState, ...details };
+      notify();
     },
-    hydration: {
-      state: {
-        ...input.defaults,
-        itemName: 'A',
-        imageFileName: 'a.jpg',
-        imagePreviewUrl: input.previewA,
-      },
-      imageFile: input.fileA,
-    } as { state: Record<string, unknown>; imageFile: File } | null,
-    shouldSkipImageProcessing() {
-      return false;
+    editWorkbench(edit: { kind: string; key?: string; value?: unknown }) {
+      if (edit.kind === 'field' && edit.key) {
+        renderState = { ...renderState, [edit.key]: edit.value };
+        notify();
+      }
     },
-    beginImageWatch(file: File | undefined) {
+    selectArtwork(file: File | undefined) {
       if (file === undefined) {
         currentBundle = null;
-        return { id: 1, kind: 'clear' as const };
+        renderState = {
+          ...renderState,
+          imagePreviewUrl: '',
+          imageFileName: '',
+        };
+        imageFileValue = undefined;
+        notify();
+        return;
       }
       if (!sawImage) {
         sawImage = true;
-        return { id: 1, kind: 'skip' as const };
+        imageFileValue = file;
+        return;
       }
-      return { id: 2, kind: 'prepare' as const };
-    },
-    cancelImageWatch() {
-      return undefined;
-    },
-    acceptPreview(
-      _id: number,
-      preview: { bundle?: unknown; previewUrl: string },
-    ) {
-      currentBundle = preview.bundle ?? null;
-      return true;
-    },
-    failPreview() {
-      return undefined;
+      if (file === input.fileB) {
+        currentBundle = input.bundleB;
+        renderState = {
+          ...renderState,
+          imageFileName: file.name,
+          imagePreviewUrl: input.previewB,
+        };
+      } else if (file === input.fileA2) {
+        currentBundle = input.bundleA;
+        renderState = {
+          ...renderState,
+          imageFileName: file.name,
+          imagePreviewUrl: input.previewA,
+        };
+      } else {
+        currentBundle = input.bundleA;
+        renderState = {
+          ...renderState,
+          imageFileName: file.name,
+          imagePreviewUrl: input.previewA,
+        };
+      }
+      imageFileValue = file;
+      notify();
     },
     captureArtwork() {
       return currentBundle;
-    },
-    commitClear() {
-      currentBundle = null;
-    },
-    scheduleSnapshot() {
-      return undefined;
-    },
-    cancelDebounce() {
-      return undefined;
     },
     notifyStoreDisconnected() {
       return undefined;
     },
   };
+  Object.defineProperty(values, 'imageFile', {
+    get() {
+      return imageFileValue;
+    },
+    set(file: File | undefined) {
+      imageFileValue = file;
+      session.selectArtwork(file);
+    },
+    enumerable: true,
+    configurable: true,
+  });
   const cells: unknown[] = [];
   const effects: Array<() => void> = [];
   const refs: Array<{ current: unknown }> = [];
@@ -569,6 +619,12 @@ async function openWorkbench(input: {
     },
     useMemo(fn: () => unknown) {
       return fn();
+    },
+    useSyncExternalStore<T>(
+      _subscribe: (onStoreChange: () => void) => () => void,
+      getSnapshot: () => T,
+    ) {
+      return getSnapshot();
     },
     useEffect(fn: () => (() => void) | undefined, deps: unknown[]) {
       const index = cursor;
@@ -846,14 +902,22 @@ async function openWorkbench(input: {
   } as unknown as Document;
   render();
   const slot = () => {
-    const ref = refs[0] as {
-      current: {
-        dataUrl?: string;
-        promise?: Promise<{ storageId: string }>;
-      } | null;
-    };
-    assert.ok(ref);
-    return ref;
+    const ref = refs.find((candidate) => {
+      const current = candidate.current;
+      return (
+        !!current &&
+        typeof current === 'object' &&
+        ('dataUrl' in current || 'promise' in current)
+      );
+    }) as
+      | {
+          current: {
+            dataUrl?: string;
+            promise?: Promise<{ storageId: string }>;
+          } | null;
+        }
+      | undefined;
+    return ref ?? { current: null };
   };
   const surface = () => {
     const lockIndex = refs.findIndex(
@@ -910,12 +974,10 @@ async function openWorkbench(input: {
     },
     slot,
     present() {
-      const presentRef = refs[1] as { current: boolean };
-      return presentRef?.current;
+      return renderState['itemName'] === 'A';
     },
     previewUrl() {
-      const state = cells[0] as { imagePreviewUrl?: string } | undefined;
-      return state?.imagePreviewUrl ?? '';
+      return (renderState['imagePreviewUrl'] as string | undefined) ?? '';
     },
     render,
     click() {
@@ -956,11 +1018,7 @@ async function openWorkbench(input: {
     },
     async settleReplacement(nextPreview: string) {
       render();
-      await pump(
-        () =>
-          (cells[0] as { imagePreviewUrl?: string } | undefined)
-            ?.imagePreviewUrl === nextPreview,
-      );
+      await pump(() => renderState['imagePreviewUrl'] === nextPreview);
       render();
     },
     dispose() {

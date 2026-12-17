@@ -1,43 +1,34 @@
 'use client';
 
 import { zodResolver } from '@hookform/resolvers/zod';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import { useForm } from 'react-hook-form';
 import { resolveCardStyle } from '@/features/card-renderer/lib/card-style';
-import { readArtworkLimitError } from '@/lib/artwork-limit-error';
 import {
   DownloadControlsCard,
   type ItemExportCompletePayload,
 } from './components/download-controls-card';
 import { ItemDetailsForm } from './components/item-details-form';
 import { PreviewColumn } from './components/preview-column';
-import {
-  createArtworkReadGate,
-  isAbortError,
-  markPreparedFile,
-} from './lib/artwork-source';
-import { editWorkbench, type WorkbenchEdit } from './lib/edit-workbench';
+import type { WorkbenchEdit } from './lib/edit-workbench';
 import type { CapturedCardExport } from './lib/export-card-artwork';
-import {
-  preparedArtworkBundle,
-  readPreparedArtwork,
-} from './lib/read-image-preview-data';
 import { usePersistItemExport } from './lib/use-persist-item-export';
-import { bindWorkbenchFormAutosave } from './lib/workbench-form-autosave';
 import {
   type WorkbenchItemDetailsFormValues,
   workbenchItemDetailsSchema,
 } from './lib/workbench-form-schema';
-import {
-  defaultMagicItemWorkbenchState,
-  type MagicItemWorkbenchState,
-  withArtworkChoice,
-  withItemDetails,
-} from './lib/workbench-options';
-import { readBlobAsDataUrl } from './lib/workbench-persistence';
+import { defaultMagicItemWorkbenchState } from './lib/workbench-options';
 import {
   createBrowserWorkbenchPersistenceSession,
+  type WorkbenchDraftArtwork,
   type WorkbenchPersistenceSession,
+  type WorkbenchSessionSnapshot,
   workbenchPersistenceCopy,
 } from './lib/workbench-persistence-session';
 import { toWorkbenchSnapshotForExport } from './lib/workbench-snapshot-for-export';
@@ -52,6 +43,29 @@ const formDefaultValues: WorkbenchItemDetailsFormValues = {
   mechanicalDescription: defaultMagicItemWorkbenchState.mechanicalDescription,
 };
 
+const loadingSessionSnapshot: WorkbenchSessionSnapshot = { phase: 'loading' };
+
+const detailFieldKeys = [
+  'itemName',
+  'classificationAndRarity',
+  'requiresAttunement',
+  'flavorDescription',
+  'mechanicalDescription',
+] as const satisfies ReadonlyArray<keyof WorkbenchItemDetailsFormValues>;
+
+function imageFileFromArtwork(
+  artwork: WorkbenchDraftArtwork,
+): File | undefined {
+  switch (artwork.status) {
+    case 'preparing':
+    case 'ready':
+      return artwork.selectedFile;
+    case 'empty':
+    case 'failed':
+      return undefined;
+  }
+}
+
 interface ItemCardWorkbenchProps {
   showAdvancedWorkbenchControls: boolean;
 }
@@ -59,42 +73,39 @@ interface ItemCardWorkbenchProps {
 export function ItemCardWorkbench({
   showAdvancedWorkbenchControls,
 }: ItemCardWorkbenchProps) {
-  const [workbenchState, setWorkbenchState] = useState<MagicItemWorkbenchState>(
-    defaultMagicItemWorkbenchState,
-  );
-  const [persistencePhase, setPersistencePhase] = useState<
-    'loading' | 'settled'
-  >('loading');
-  const [persistenceMessage, setPersistenceMessage] = useState<string | null>(
-    null,
-  );
-  const [hydrationEpoch, setHydrationEpoch] = useState(0);
-  const [artworkLogical, setArtworkLogical] = useState<{
-    width: number;
-    height: number;
-  } | null>(null);
-  const { persistItemExport, captureReuseOwnership } = usePersistItemExport(
-    workbenchState.imagePreviewUrl,
-  );
   const sessionRef = useRef<WorkbenchPersistenceSession | null>(null);
-  const hydrationFileRef = useRef<File | undefined | null>(null);
-  const previewStateRef = useRef<MagicItemWorkbenchState>(
-    defaultMagicItemWorkbenchState,
-  );
+  const externalListenersRef = useRef(new Set<() => void>());
+  const appliedRevisionRef = useRef(-1);
+  const [editorMounted, setEditorMounted] = useState(false);
+
+  const subscribe = useCallback((onStoreChange: () => void) => {
+    externalListenersRef.current.add(onStoreChange);
+    const session = sessionRef.current;
+    const unsubscribeSession = session?.subscribe(onStoreChange);
+    return () => {
+      externalListenersRef.current.delete(onStoreChange);
+      unsubscribeSession?.();
+    };
+  }, []);
+
+  const getSnapshot = useCallback((): WorkbenchSessionSnapshot => {
+    return sessionRef.current?.getSnapshot() ?? loadingSessionSnapshot;
+  }, []);
+
+  const snapshot = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+
+  const previewUrl =
+    snapshot.phase === 'settled'
+      ? snapshot.draft.renderState.imagePreviewUrl
+      : '';
+  const { persistItemExport, captureReuseOwnership } =
+    usePersistItemExport(previewUrl);
   const cardRef = useRef<HTMLDivElement>(null);
-  const artworkReader = useRef(
-    createArtworkReadGate((file, isCancelled) =>
-      readPreparedArtwork(file, { isCancelled }),
-    ),
-  );
 
   const form = useForm<WorkbenchItemDetailsFormValues>({
     resolver: zodResolver(workbenchItemDetailsSchema),
     defaultValues: formDefaultValues,
   });
-
-  const formValues = form.watch();
-  const imageFile = formValues.imageFile;
 
   useEffect(() => {
     let cancelled = false;
@@ -104,27 +115,9 @@ export function ItemCardWorkbench({
       if (cancelled) {
         return;
       }
-      const hydration = session.takeHydration();
-      if (hydration) {
-        hydrationFileRef.current = hydration.imageFile;
-        form.reset({
-          itemName: hydration.state.itemName,
-          classificationAndRarity: hydration.state.classificationAndRarity,
-          requiresAttunement: hydration.state.requiresAttunement,
-          flavorDescription: hydration.state.flavorDescription,
-          mechanicalDescription: hydration.state.mechanicalDescription,
-          imageFile: hydration.imageFile,
-        });
-        const restored = session.captureArtwork();
-        setArtworkLogical(
-          restored
-            ? { width: restored.crop.width, height: restored.crop.height }
-            : null,
-        );
-        setWorkbenchState(hydration.state);
-        setHydrationEpoch((value) => value + 1);
+      for (const listener of externalListenersRef.current) {
+        listener();
       }
-      setPersistenceMessage(session.getNotice());
     });
     session.start();
     return () => {
@@ -135,141 +128,84 @@ export function ItemCardWorkbench({
         sessionRef.current = null;
       }
     };
-  }, [form]);
-
-  useEffect(() => {
-    if (
-      hydrationEpoch === 0 ||
-      hydrationFileRef.current === null ||
-      persistencePhase === 'settled'
-    ) {
-      return;
-    }
-    const expectedFile = hydrationFileRef.current;
-    if (expectedFile instanceof File && imageFile !== expectedFile) {
-      return;
-    }
-    setPersistencePhase('settled');
-  }, [hydrationEpoch, imageFile, persistencePhase]);
-
-  useEffect(() => {
-    if (persistencePhase !== 'settled') {
-      return;
-    }
-    const session = sessionRef.current;
-    if (!session) {
-      return;
-    }
-    const watch = session.beginImageWatch(imageFile);
-    let cancelled = false;
-    if (watch.kind === 'clear') {
-      setArtworkLogical(null);
-      setWorkbenchState((previousState) =>
-        withArtworkChoice(previousState, null),
-      );
-      session.commitClear(previewStateRef.current);
-    } else if (watch.kind === 'prepare' && imageFile) {
-      const selectedFile = imageFile;
-      setArtworkLogical(null);
-      setWorkbenchState((previousState) =>
-        withArtworkChoice(previousState, null),
-      );
-      void artworkReader.current
-        .submit(selectedFile, () => cancelled)
-        .then(async (prepared) => {
-          if (cancelled) {
-            return;
-          }
-          const previewUrl = await readBlobAsDataUrl(prepared.previewBlob);
-          if (cancelled) {
-            return;
-          }
-          const accepted = session.acceptPreview(watch.id, {
-            file: markPreparedFile(selectedFile),
-            previewUrl,
-            aspectRatio: prepared.aspectRatio,
-            bundle: preparedArtworkBundle(prepared),
-          });
-          if (!accepted || cancelled) {
-            return;
-          }
-          setArtworkLogical({
-            width: prepared.crop.width,
-            height: prepared.crop.height,
-          });
-          setWorkbenchState((previousState) =>
-            withArtworkChoice(previousState, {
-              imageFileName: selectedFile.name,
-              imagePreviewUrl: previewUrl,
-              resolvedImageAspectRatio: prepared.aspectRatio,
-            }),
-          );
-        })
-        .catch((error: unknown) => {
-          if (cancelled || isAbortError(error)) {
-            return;
-          }
-          session.failPreview(watch.id, readArtworkLimitError(error)?.message);
-        });
-    }
-    return () => {
-      cancelled = true;
-      session.cancelImageWatch(watch.id);
-    };
-  }, [imageFile, persistencePhase]);
-
-  const { imageFile: _imageFile, ...formValuesForPreview } = formValues;
-  const previewState: MagicItemWorkbenchState = withItemDetails(
-    workbenchState,
-    formValuesForPreview,
-  );
-
-  previewStateRef.current = previewState;
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: workbenchState covers preview-only controls; form.watch only fires for form fields.
-  useEffect(() => {
-    if (persistencePhase !== 'settled') {
-      return;
-    }
-    const session = sessionRef.current;
-    if (!session) {
-      return;
-    }
-
-    const autosave = bindWorkbenchFormAutosave({
-      watch: (callback) => form.watch(callback),
-      getRenderedState: () => previewStateRef.current,
-      scheduleSnapshot: (state) => {
-        session.scheduleSnapshot(state);
-      },
-      onScheduled: () => {
-        setPersistenceMessage(session.getNotice());
-      },
-    });
-    autosave.scheduleRendered();
-
-    return () => {
-      autosave.unsubscribe();
-      session.cancelDebounce();
-    };
-  }, [form, persistencePhase, workbenchState]);
-
-  const onWorkbenchEdit = useCallback((edit: WorkbenchEdit) => {
-    setWorkbenchState((previousState) =>
-      editWorkbench(previousState, previewStateRef.current, edit),
-    );
   }, []);
 
-  const previewReadyForFile =
-    !(imageFile instanceof File) ||
-    workbenchState.imagePreviewUrl.trim() !== '';
+  useEffect(() => {
+    if (snapshot.phase !== 'settled') {
+      return;
+    }
+    const { draft } = snapshot;
+    if (draft.revision === appliedRevisionRef.current) {
+      return;
+    }
+    if (draft.formSync === 'reset') {
+      const current = form.getValues();
+      const nextImageFile = imageFileFromArtwork(draft.artwork);
+      for (const key of detailFieldKeys) {
+        const nextValue = draft.renderState[key];
+        if (!Object.is(current[key], nextValue)) {
+          form.setValue(key, nextValue, { shouldDirty: false });
+        }
+      }
+      if (!Object.is(current.imageFile, nextImageFile)) {
+        form.setValue('imageFile', nextImageFile, { shouldDirty: false });
+      }
+    }
+    appliedRevisionRef.current = draft.revision;
+    setEditorMounted(true);
+  }, [form, snapshot]);
+
+  useEffect(() => {
+    if (!editorMounted) {
+      return;
+    }
+    const subscription = form.watch((values, { name }) => {
+      if (name === 'imageFile') {
+        return;
+      }
+      const session = sessionRef.current;
+      if (!session) {
+        return;
+      }
+      session.editItemDetails({
+        itemName: values.itemName ?? '',
+        classificationAndRarity: values.classificationAndRarity ?? '',
+        requiresAttunement: values.requiresAttunement ?? false,
+        flavorDescription: values.flavorDescription ?? '',
+        mechanicalDescription: values.mechanicalDescription ?? '',
+      });
+    });
+    return () => subscription.unsubscribe();
+  }, [editorMounted, form]);
+
+  const onArtworkSelected = useCallback((file: File | undefined) => {
+    sessionRef.current?.selectArtwork(file);
+  }, []);
+
+  const onWorkbenchEdit = useCallback((edit: WorkbenchEdit) => {
+    sessionRef.current?.editWorkbench(edit);
+  }, []);
+
+  const renderState =
+    snapshot.phase === 'settled'
+      ? snapshot.draft.renderState
+      : defaultMagicItemWorkbenchState;
+  const artwork =
+    snapshot.phase === 'settled'
+      ? snapshot.draft.artwork
+      : { status: 'empty' as const };
+  const persistenceMessage =
+    snapshot.phase === 'settled' ? snapshot.notice : null;
+
+  const layoutPending =
+    resolveCardStyle(renderState.cardStyle).layout === 'pending';
   const canDownload =
-    resolveCardStyle(workbenchState.cardStyle).layout !== 'pending' &&
-    previewReadyForFile;
+    snapshot.phase === 'settled' &&
+    artwork.status !== 'preparing' &&
+    !layoutPending;
 
   const handleBeforeDownload = useCallback(async () => {
-    const formValid = await form.trigger();
-    return formValid;
+    return await form.trigger();
   }, [form]);
 
   const captureExport = useCallback(
@@ -277,7 +213,11 @@ export function ItemCardWorkbench({
       format: 'png' | 'jpg';
       pixelRatio: 1 | 2;
     }): CapturedCardExport => {
-      const state = { ...previewStateRef.current };
+      const snap = sessionRef.current?.getSnapshot();
+      const state =
+        snap?.phase === 'settled'
+          ? snap.draft.renderState
+          : defaultMagicItemWorkbenchState;
       return {
         state,
         snapshot: toWorkbenchSnapshotForExport(state),
@@ -305,9 +245,12 @@ export function ItemCardWorkbench({
     [persistItemExport],
   );
 
-  return (
-    <div className="flex w-full flex-col gap-6">
-      {persistencePhase === 'loading' ? (
+  const artworkLogical =
+    artwork.status === 'ready' ? artwork.logicalSize : null;
+
+  if (!editorMounted) {
+    return (
+      <div className="flex w-full flex-col gap-6">
         <p
           role="status"
           aria-live="polite"
@@ -316,56 +259,59 @@ export function ItemCardWorkbench({
         >
           {workbenchPersistenceCopy.loading}
         </p>
-      ) : (
-        <>
-          {persistenceMessage ? (
-            <p
-              role="status"
-              aria-live="polite"
-              className="text-sm text-muted-foreground"
-            >
-              {persistenceMessage}
-            </p>
-          ) : null}
-          <div className="grid auto-rows-fr gap-6 xl:grid-cols-[minmax(340px,2fr)_3fr]">
-            <div data-print-hide className="animate-entrance">
-              <ItemDetailsForm
-                control={form.control}
-                formErrors={form.formState.errors}
-                trigger={form.trigger}
-              />
-            </div>
-            <div className="animate-entrance animate-entrance-delay-1">
-              <PreviewColumn
-                cardRef={cardRef}
-                showAdvancedWorkbenchControls={showAdvancedWorkbenchControls}
-                workbenchState={previewState}
-                onWorkbenchEdit={onWorkbenchEdit}
-                {...(artworkLogical
-                  ? {
-                      artworkLogicalWidth: artworkLogical.width,
-                      artworkLogicalHeight: artworkLogical.height,
-                    }
-                  : {})}
-              />
-            </div>
-          </div>
+      </div>
+    );
+  }
 
-          <div
-            data-print-hide
-            className="animate-entrance animate-entrance-delay-2"
-          >
-            <DownloadControlsCard
-              cardRef={cardRef}
-              getItemName={() => form.getValues('itemName')}
-              disabled={!canDownload}
-              onBeforeDownload={handleBeforeDownload}
-              captureExport={captureExport}
-              onExportComplete={handleExportComplete}
-            />
-          </div>
-        </>
-      )}
+  return (
+    <div className="flex w-full flex-col gap-6">
+      {persistenceMessage ? (
+        <p
+          role="status"
+          aria-live="polite"
+          className="text-sm text-muted-foreground"
+        >
+          {persistenceMessage}
+        </p>
+      ) : null}
+      <div className="grid auto-rows-fr gap-6 xl:grid-cols-[minmax(340px,2fr)_3fr]">
+        <div data-print-hide className="animate-entrance">
+          <ItemDetailsForm
+            control={form.control}
+            formErrors={form.formState.errors}
+            trigger={form.trigger}
+            onArtworkSelected={onArtworkSelected}
+          />
+        </div>
+        <div className="animate-entrance animate-entrance-delay-1">
+          <PreviewColumn
+            cardRef={cardRef}
+            showAdvancedWorkbenchControls={showAdvancedWorkbenchControls}
+            workbenchState={renderState}
+            onWorkbenchEdit={onWorkbenchEdit}
+            {...(artworkLogical
+              ? {
+                  artworkLogicalWidth: artworkLogical.width,
+                  artworkLogicalHeight: artworkLogical.height,
+                }
+              : {})}
+          />
+        </div>
+      </div>
+
+      <div
+        data-print-hide
+        className="animate-entrance animate-entrance-delay-2"
+      >
+        <DownloadControlsCard
+          cardRef={cardRef}
+          getItemName={() => form.getValues('itemName')}
+          disabled={!canDownload}
+          onBeforeDownload={handleBeforeDownload}
+          captureExport={captureExport}
+          onExportComplete={handleExportComplete}
+        />
+      </div>
     </div>
   );
 }

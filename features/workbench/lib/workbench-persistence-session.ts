@@ -1,14 +1,20 @@
 'use client';
 
+import { readArtworkLimitError } from '@/lib/artwork-limit-error';
 import { artworkLimitCopy, fitsDisplayBudget } from './artwork-geometry';
 import {
   type ArtworkBundle,
-  bundleFromLegacyBlob,
-  isPreparedFile,
-  markPreparedFile,
+  createArtworkReadGate,
+  isAbortError,
+  type PreparedArtwork,
   readArtworkBundle,
 } from './artwork-source';
-import { measureImageBlob } from './read-image-preview-data';
+import { editWorkbench, type WorkbenchEdit } from './edit-workbench';
+import {
+  measureImageBlob,
+  preparedArtworkBundle,
+  readPreparedArtwork,
+} from './read-image-preview-data';
 import {
   createWorkbenchArtworkStore,
   type WorkbenchArtworkStore,
@@ -19,7 +25,9 @@ import {
 import {
   defaultMagicItemWorkbenchState,
   type MagicItemWorkbenchState,
+  type WorkbenchItemDetails,
   withArtworkChoice,
+  withItemDetails,
 } from './workbench-options';
 import {
   decodeImageDataUrl,
@@ -64,32 +72,49 @@ export function workbenchImageFailureNotice(reason?: string): string {
   return `${lead} ${workbenchPersistenceCopy.imageSavingPaused}`;
 }
 
+export type WorkbenchDraftArtwork =
+  | { status: 'empty' }
+  | { status: 'preparing'; selectedFile: File }
+  | {
+      status: 'ready';
+      selectedFile: File;
+      logicalSize: { width: number; height: number };
+    }
+  | { status: 'failed' };
+
+export type WorkbenchDraft = {
+  renderState: MagicItemWorkbenchState;
+  artwork: WorkbenchDraftArtwork;
+  formSync: 'keep' | 'reset';
+  revision: number;
+};
+
+export type WorkbenchSessionSnapshot =
+  | { phase: 'loading' }
+  | { phase: 'settled'; draft: WorkbenchDraft; notice: string | null };
+
 export interface WorkbenchClock {
   setTimeout(callback: () => void, delayMs: number): { cancel: () => void };
 }
 
-export interface WorkbenchHydration {
-  state: MagicItemWorkbenchState;
-  imageFile: File | undefined;
-}
-
-export type ImageWatchKind = 'ignore' | 'skip' | 'clear' | 'prepare';
-
-export interface ImageWatch {
-  id: number;
-  kind: ImageWatchKind;
-}
-
-export interface AcceptedPreview {
-  file: File;
-  previewUrl: string;
-  aspectRatio: number;
-  bundle?: ArtworkBundle;
+export interface WorkbenchPersistenceSession {
+  start(): void;
+  dispose(): void;
+  subscribe(listener: () => void): () => void;
+  getSnapshot(): WorkbenchSessionSnapshot;
+  editItemDetails(details: WorkbenchItemDetails): void;
+  editWorkbench(edit: WorkbenchEdit): void;
+  selectArtwork(file: File | undefined): void;
+  captureArtwork(): ArtworkBundle | null;
+  notifyStoreDisconnected(): void;
 }
 
 export interface WorkbenchPersistenceDeps {
   store: WorkbenchArtworkStore;
-  convertPreviewToBlob: (dataUrl: string) => Promise<Blob>;
+  readArtwork: (
+    file: File,
+    isCancelled: () => boolean,
+  ) => Promise<PreparedArtwork>;
   blobToDataUrl: (blob: Blob) => Promise<string>;
   decodeImageDataUrl: (dataUrl: string) => Promise<boolean>;
   measureImageDataUrl?: (
@@ -102,27 +127,8 @@ export interface WorkbenchPersistenceDeps {
   autosaveMs?: number;
 }
 
-export interface WorkbenchPersistenceSession {
-  start(): void;
-  dispose(): void;
-  subscribe(listener: () => void): () => void;
-  getPhase(): 'loading' | 'settled';
-  getNotice(): string | null;
-  takeHydration(): WorkbenchHydration | null;
-  shouldSkipImageProcessing(file: File | undefined): boolean;
-  beginImageWatch(file: File | undefined): ImageWatch;
-  cancelImageWatch(id: number): void;
-  acceptPreview(id: number, preview: AcceptedPreview): boolean;
-  failPreview(id: number, message?: string): void;
-  captureArtwork(): ArtworkBundle | null;
-  commitClear(state: MagicItemWorkbenchState): void;
-  scheduleSnapshot(state: MagicItemWorkbenchState): void;
-  cancelDebounce(): void;
-  notifyStoreDisconnected(): void;
-}
-
 type PersistenceMode = 'autosave' | 'recover' | 'frozen';
-type WatchKind = ImageWatchKind;
+type ArtworkStatus = 'empty' | 'preparing' | 'ready' | 'failed';
 
 function systemWorkbenchClock(): WorkbenchClock {
   return {
@@ -183,6 +189,62 @@ function withoutPreview(
   };
 }
 
+function selectedFileFromArtwork(
+  status: ArtworkStatus,
+  file: File | undefined,
+): File | undefined {
+  if (status === 'preparing' || status === 'ready') {
+    return file;
+  }
+  return undefined;
+}
+
+function buildDraftArtwork(
+  status: ArtworkStatus,
+  file: File | undefined,
+  logicalSize: { width: number; height: number } | null,
+): WorkbenchDraftArtwork {
+  switch (status) {
+    case 'empty':
+      return { status: 'empty' };
+    case 'preparing':
+      return { status: 'preparing', selectedFile: file as File };
+    case 'ready':
+      return {
+        status: 'ready',
+        selectedFile: file as File,
+        logicalSize: logicalSize as { width: number; height: number },
+      };
+    case 'failed':
+      return { status: 'failed' };
+  }
+}
+
+function artworkDraftEqual(
+  left: WorkbenchDraftArtwork,
+  right: WorkbenchDraftArtwork,
+): boolean {
+  if (left.status !== right.status) {
+    return false;
+  }
+  switch (left.status) {
+    case 'empty':
+    case 'failed':
+      return true;
+    case 'preparing':
+      return (
+        right.status === 'preparing' && left.selectedFile === right.selectedFile
+      );
+    case 'ready':
+      return (
+        right.status === 'ready' &&
+        left.selectedFile === right.selectedFile &&
+        left.logicalSize.width === right.logicalSize.width &&
+        left.logicalSize.height === right.logicalSize.height
+      );
+  }
+}
+
 export function createWorkbenchPersistenceSession(
   deps: WorkbenchPersistenceDeps,
 ): WorkbenchPersistenceSession {
@@ -201,36 +263,25 @@ export function createWorkbenchPersistenceSession(
   let disposed = false;
   let started = false;
   let hydrateGeneration = 0;
-  let imageEpoch = 0;
+  let readEpoch = 0;
   let queueTicket = 0;
   let chain: Promise<void> = Promise.resolve();
-  let sawLiveImage = false;
-  let watchKind: WatchKind = 'ignore';
-  let preparation: 'idle' | 'pending' | 'accepted' | 'failed' = 'idle';
-  let failedGeneration: number | null = null;
-  let restoredFile: File | undefined;
-  let acceptedFile: File | undefined;
+  let artworkStatus: ArtworkStatus = 'empty';
+  let artworkFile: File | undefined;
+  let artworkLogicalSize: { width: number; height: number } | null = null;
+  let formSync: 'keep' | 'reset' = 'keep';
+  let draftRevision = 0;
   let durableAssetKey: string | null = null;
   let currentBundle: ArtworkBundle | null = null;
   let lastCommittedJson: string | null = null;
-  let latestState: MagicItemWorkbenchState | null = null;
-  let hydration: WorkbenchHydration | null = null;
+  let latestState: MagicItemWorkbenchState = defaultMagicItemWorkbenchState;
   let debounce: { cancel: () => void } | null = null;
   let loadTimer: { cancel: () => void } | null = null;
   let metadataQueued = false;
-  let cancelConversionWait: (() => void) | null = null;
-  let conversion: {
-    epoch: number;
-    assetKey: string;
-    promise: Promise<Blob>;
-  } | null = null;
   const listeners = new Set<() => void>();
 
-  const emit = () => {
-    for (const listener of listeners) {
-      listener();
-    }
-  };
+  let cachedSnapshot: WorkbenchSessionSnapshot = { phase: 'loading' };
+  let cachedDraft: WorkbenchDraft | null = null;
 
   const rememberWarning = () => {
     if (warned) {
@@ -238,19 +289,6 @@ export function createWorkbenchPersistenceSession(
     }
     warned = true;
     warn(notice ?? workbenchPersistenceCopy.saveFailed);
-  };
-
-  const applyImageFailureNotice = (message?: string) => {
-    if (mode === 'frozen') {
-      return;
-    }
-    const failure = workbenchImageFailureNotice(message);
-    if (mode === 'recover' && recoveryNoticeBase) {
-      notice = `${recoveryNoticeBase} ${failure}`;
-    } else {
-      notice = failure;
-    }
-    emit();
   };
 
   const isCurrent = (generation: number) =>
@@ -265,8 +303,6 @@ export function createWorkbenchPersistenceSession(
     queueTicket += 1;
     cancelDebounce();
     metadataQueued = false;
-    cancelConversionWait?.();
-    cancelConversionWait = null;
     deps.store.abortActive();
   };
 
@@ -285,25 +321,85 @@ export function createWorkbenchPersistenceSession(
       );
   };
 
-  const publish = (
+  const bumpDraft = (nextFormSync: 'keep' | 'reset') => {
+    formSync = nextFormSync;
+    draftRevision += 1;
+  };
+
+  const syncSnapshot = () => {
+    if (phase === 'loading') {
+      if (cachedSnapshot.phase !== 'loading') {
+        cachedSnapshot = { phase: 'loading' };
+        cachedDraft = null;
+        for (const listener of listeners) {
+          listener();
+        }
+      }
+      return;
+    }
+    const nextArtwork = buildDraftArtwork(
+      artworkStatus,
+      artworkFile,
+      artworkLogicalSize,
+    );
+    const nextDraft: WorkbenchDraft = {
+      renderState: latestState,
+      artwork: nextArtwork,
+      formSync,
+      revision: draftRevision,
+    };
+    if (
+      cachedSnapshot.phase === 'settled' &&
+      cachedDraft &&
+      cachedDraft.renderState === nextDraft.renderState &&
+      cachedDraft.formSync === nextDraft.formSync &&
+      cachedDraft.revision === nextDraft.revision &&
+      artworkDraftEqual(cachedDraft.artwork, nextDraft.artwork) &&
+      cachedSnapshot.notice === notice
+    ) {
+      return;
+    }
+    cachedDraft = nextDraft;
+    cachedSnapshot = {
+      phase: 'settled',
+      draft: nextDraft,
+      notice,
+    };
+    for (const listener of listeners) {
+      listener();
+    }
+  };
+
+  const settleHydration = (
     generation: number,
     state: MagicItemWorkbenchState,
     imageFile: File | undefined,
     rawJson: string | null,
     assetKey: string | null,
+    bundle: ArtworkBundle | null,
+    logicalSize: { width: number; height: number } | null,
+    nextNotice: string | null,
   ) => {
     if (!isCurrent(generation)) {
       return;
     }
     latestState = { ...state };
-    restoredFile = imageFile;
-    acceptedFile = imageFile;
     durableAssetKey = assetKey;
     lastCommittedJson = rawJson;
-    hydration = { state, imageFile };
+    currentBundle = bundle;
+    notice = nextNotice;
+    artworkFile = imageFile;
+    artworkLogicalSize = logicalSize;
+    if (imageFile && logicalSize) {
+      artworkStatus = 'ready';
+    } else {
+      artworkStatus = 'empty';
+      artworkFile = undefined;
+      artworkLogicalSize = null;
+    }
     phase = 'settled';
-    preparation = imageFile ? 'accepted' : 'idle';
-    emit();
+    bumpDraft('reset');
+    syncSnapshot();
   };
 
   const failClosed = (
@@ -317,7 +413,20 @@ export function createWorkbenchPersistenceSession(
     notice = messageFor(reason);
     rememberWarning();
     currentBundle = null;
-    publish(generation, defaultMagicItemWorkbenchState, undefined, null, null);
+    artworkStatus = 'empty';
+    artworkFile = undefined;
+    artworkLogicalSize = null;
+    latestState = { ...defaultMagicItemWorkbenchState };
+    settleHydration(
+      generation,
+      defaultMagicItemWorkbenchState,
+      undefined,
+      null,
+      null,
+      null,
+      null,
+      notice,
+    );
   };
 
   const degrade = (
@@ -333,12 +442,18 @@ export function createWorkbenchPersistenceSession(
     recoveryNoticeBase = workbenchPersistenceCopy.corrupt;
     rememberWarning();
     currentBundle = null;
-    publish(
+    artworkStatus = 'empty';
+    artworkFile = undefined;
+    artworkLogicalSize = null;
+    settleHydration(
       generation,
       withoutPreview(state),
       undefined,
       null,
       retainedAssetKey,
+      null,
+      null,
+      notice,
     );
   };
 
@@ -349,7 +464,7 @@ export function createWorkbenchPersistenceSession(
     mode = 'frozen';
     notice = messageFor(reason);
     rememberWarning();
-    emit();
+    syncSnapshot();
   };
 
   const noteCommitFailure = (result: WorkbenchCommitResult) => {
@@ -370,27 +485,30 @@ export function createWorkbenchPersistenceSession(
     mode = 'autosave';
     notice = null;
     recoveryNoticeBase = null;
-    emit();
-    const state = latestState;
-    if (!state || disposed) {
+    syncSnapshot();
+    if (disposed) {
       return;
     }
     if (
-      encodeWorkbenchEnvelopeV8(state, durableAssetKey) !== lastCommittedJson
+      encodeWorkbenchEnvelopeV8(latestState, durableAssetKey) !==
+      lastCommittedJson
     ) {
       enqueueMetadata();
     }
   };
 
-  const snapshotForPreview = (
-    preview: AcceptedPreview,
-  ): MagicItemWorkbenchState => {
-    const base = latestState ?? defaultMagicItemWorkbenchState;
-    return withArtworkChoice(base, {
-      imageFileName: preview.file.name,
-      imagePreviewUrl: preview.previewUrl,
-      resolvedImageAspectRatio: preview.aspectRatio,
-    });
+  const scheduleDebouncedSave = () => {
+    if (disposed || phase !== 'settled' || mode !== 'autosave') {
+      return;
+    }
+    if (artworkStatus === 'preparing') {
+      return;
+    }
+    cancelDebounce();
+    debounce = clock.setTimeout(() => {
+      debounce = null;
+      enqueueMetadata();
+    }, autosaveMs);
   };
 
   const enqueueMetadata = () => {
@@ -398,8 +516,7 @@ export function createWorkbenchPersistenceSession(
       metadataQueued ||
       disposed ||
       mode !== 'autosave' ||
-      preparation === 'pending' ||
-      failedGeneration === imageEpoch
+      artworkStatus === 'preparing'
     ) {
       return;
     }
@@ -411,15 +528,11 @@ export function createWorkbenchPersistenceSession(
         ticket !== queueTicket ||
         disposed ||
         mode !== 'autosave' ||
-        preparation === 'pending' ||
-        failedGeneration === imageEpoch
+        artworkStatus === 'preparing'
       ) {
         return;
       }
       const state = latestState;
-      if (!state) {
-        return;
-      }
       const assetKey = durableAssetKey;
       const json = encodeWorkbenchEnvelopeV8(state, assetKey);
       if (json === lastCommittedJson) {
@@ -438,13 +551,8 @@ export function createWorkbenchPersistenceSession(
         return;
       }
       lastCommittedJson = json;
-      if (mode === 'autosave' && notice !== null) {
-        notice = null;
-        emit();
-      }
       const current = latestState;
       if (
-        current &&
         encodeWorkbenchEnvelopeV8(current, durableAssetKey) !== json &&
         mode === 'autosave'
       ) {
@@ -465,11 +573,85 @@ export function createWorkbenchPersistenceSession(
     fileName: string,
     fallbackMime: string,
   ) => {
-    return markPreparedFile(
-      new File([bundle.source], fileName.trim() || 'image.png', {
-        type: bundle.source.type || fallbackMime,
-      }),
-    );
+    return new File([bundle.source], fileName.trim() || 'image.png', {
+      type: bundle.source.type || fallbackMime,
+    });
+  };
+
+  const commitArtworkClear = () => {
+    if (mode === 'frozen') {
+      return;
+    }
+    const epoch = readEpoch;
+    const ticket = queueTicket;
+    enqueue(async () => {
+      if (ticket !== queueTicket || epoch !== readEpoch || disposed) {
+        return;
+      }
+      const snapshot = withArtworkChoice(latestState, null);
+      const json = encodeWorkbenchEnvelopeV8(snapshot, null);
+      const result = await deps.store.commit({
+        kind: 'replace',
+        json,
+        assetKey: null,
+        previousAssetKey: durableAssetKey,
+      });
+      if (result.ok) {
+        durableAssetKey = null;
+        lastCommittedJson = json;
+      }
+      if (ticket !== queueTicket || epoch !== readEpoch || disposed) {
+        return;
+      }
+      if (!result.ok) {
+        mode = 'frozen';
+        notice = workbenchPersistenceCopy.clearFailed;
+        rememberWarning();
+        syncSnapshot();
+      }
+    });
+  };
+
+  const commitArtworkReplace = (
+    epoch: number,
+    assetKey: string,
+    bundle: ArtworkBundle,
+    state: MagicItemWorkbenchState,
+  ) => {
+    if (mode === 'frozen') {
+      return;
+    }
+    const ticket = queueTicket;
+    enqueue(async () => {
+      if (ticket !== queueTicket || epoch !== readEpoch || disposed) {
+        return;
+      }
+      const json = encodeWorkbenchEnvelopeV8(state, assetKey);
+      const result = await deps.store.commit({
+        kind: 'replace',
+        json,
+        assetKey,
+        previousAssetKey: durableAssetKey,
+        newBlob: bundle,
+      });
+      if (result.ok) {
+        durableAssetKey = assetKey;
+        lastCommittedJson = json;
+      }
+      if (ticket !== queueTicket || epoch !== readEpoch || disposed) {
+        return;
+      }
+      if (!result.ok) {
+        noteCommitFailure(result);
+        return;
+      }
+      currentBundle = bundle;
+      if (mode === 'autosave' && artworkStatus === 'ready') {
+        notice = null;
+        syncSnapshot();
+      }
+      recoverIfNeeded();
+    });
   };
 
   const hydrateBundle = async (
@@ -480,9 +662,17 @@ export function createWorkbenchPersistenceSession(
     artwork: unknown,
   ) => {
     if (assetKey === null) {
-      currentBundle = null;
       mode = 'autosave';
-      publish(generation, state, undefined, rawJson, null);
+      settleHydration(
+        generation,
+        state,
+        undefined,
+        rawJson,
+        null,
+        null,
+        null,
+        null,
+      );
       return;
     }
     const bundle = readArtworkBundle(artwork);
@@ -538,14 +728,20 @@ export function createWorkbenchPersistenceSession(
       state.imageFileName,
       bundle.source.type || image.mimeType,
     );
-    currentBundle = bundle;
+    const logicalSize = {
+      width: bundle.crop.width,
+      height: bundle.crop.height,
+    };
     mode = 'autosave';
-    publish(
+    settleHydration(
       generation,
       { ...state, imagePreviewUrl: dataUrl },
       file,
       rawJson,
       assetKey,
+      bundle,
+      logicalSize,
+      null,
     );
   };
 
@@ -591,10 +787,13 @@ export function createWorkbenchPersistenceSession(
           return;
         }
         mode = 'autosave';
-        publish(
+        settleHydration(
           generation,
           defaultMagicItemWorkbenchState,
           undefined,
+          null,
+          null,
+          null,
           null,
           null,
         );
@@ -604,13 +803,15 @@ export function createWorkbenchPersistenceSession(
       return;
     }
     mode = 'autosave';
-    notice = workbenchPersistenceCopy.reset;
-    publish(
+    settleHydration(
       generation,
       defaultMagicItemWorkbenchState,
       undefined,
       encodeWorkbenchEnvelopeV8(defaultMagicItemWorkbenchState, null),
       null,
+      null,
+      null,
+      workbenchPersistenceCopy.reset,
     );
   };
 
@@ -635,7 +836,101 @@ export function createWorkbenchPersistenceSession(
       return;
     }
     mode = 'autosave';
-    publish(generation, defaultMagicItemWorkbenchState, undefined, null, null);
+    settleHydration(
+      generation,
+      defaultMagicItemWorkbenchState,
+      undefined,
+      null,
+      null,
+      null,
+      null,
+      null,
+    );
+  };
+
+  const applyArtworkFailure = (message?: string) => {
+    if (mode !== 'frozen') {
+      const lead = message?.trim() || workbenchPersistenceCopy.imageUnreadable;
+      if (mode === 'recover' && recoveryNoticeBase) {
+        notice = `${recoveryNoticeBase} ${lead}`;
+      } else {
+        notice = lead;
+      }
+    }
+    artworkStatus = 'failed';
+    artworkFile = undefined;
+    artworkLogicalSize = null;
+    currentBundle = null;
+    latestState = withArtworkChoice(latestState, null);
+    bumpDraft('reset');
+    syncSnapshot();
+    commitArtworkClear();
+  };
+
+  const beginArtworkRead = (file: File) => {
+    readEpoch += 1;
+    const epoch = readEpoch;
+    invalidateQueue();
+    artworkStatus = 'preparing';
+    artworkFile = file;
+    artworkLogicalSize = null;
+    currentBundle = null;
+    latestState = withArtworkChoice(latestState, null);
+    bumpDraft('keep');
+    syncSnapshot();
+    const isCancelled = () => disposed || epoch !== readEpoch;
+    void deps
+      .readArtwork(file, isCancelled)
+      .then(async (prepared) => {
+        if (isCancelled()) {
+          return;
+        }
+        let previewUrl: string;
+        try {
+          previewUrl = await deps.blobToDataUrl(prepared.previewBlob);
+        } catch {
+          if (!isCancelled()) {
+            applyArtworkFailure();
+          }
+          return;
+        }
+        if (isCancelled()) {
+          return;
+        }
+        const bundle = preparedArtworkBundle(prepared);
+        const parsed = readArtworkBundle(bundle);
+        if (!parsed) {
+          applyArtworkFailure();
+          return;
+        }
+        const nextState = withArtworkChoice(latestState, {
+          imageFileName: file.name,
+          imagePreviewUrl: previewUrl,
+          resolvedImageAspectRatio: prepared.aspectRatio,
+        });
+        latestState = nextState;
+        artworkStatus = 'ready';
+        artworkFile = file;
+        artworkLogicalSize = {
+          width: prepared.crop.width,
+          height: prepared.crop.height,
+        };
+        currentBundle = parsed;
+        if (mode !== 'frozen') {
+          notice = null;
+        }
+        bumpDraft('keep');
+        syncSnapshot();
+        const assetKey = createAssetKey();
+        commitArtworkReplace(epoch, assetKey, parsed, nextState);
+      })
+      .catch((error: unknown) => {
+        if (isCancelled() || isAbortError(error)) {
+          return;
+        }
+        const limit = readArtworkLimitError(error);
+        applyArtworkFailure(limit?.message);
+      });
   };
 
   const session: WorkbenchPersistenceSession = {
@@ -680,10 +975,8 @@ export function createWorkbenchPersistenceSession(
       }
       disposed = true;
       hydrateGeneration += 1;
-      imageEpoch += 1;
+      readEpoch += 1;
       queueTicket += 1;
-      cancelConversionWait?.();
-      cancelConversionWait = null;
       cancelDebounce();
       loadTimer?.cancel();
       deps.store.abortActive();
@@ -698,270 +991,62 @@ export function createWorkbenchPersistenceSession(
       };
     },
 
-    getPhase() {
-      return phase;
+    getSnapshot() {
+      return cachedSnapshot;
     },
 
-    getNotice() {
-      return notice;
+    editItemDetails(details) {
+      if (disposed || phase !== 'settled') {
+        return;
+      }
+      latestState = withItemDetails(latestState, details);
+      bumpDraft('keep');
+      syncSnapshot();
+      scheduleDebouncedSave();
     },
 
-    takeHydration() {
-      const pending = hydration;
-      hydration = null;
-      return pending;
+    editWorkbench(edit) {
+      if (disposed || phase !== 'settled') {
+        return;
+      }
+      latestState = editWorkbench(latestState, edit);
+      bumpDraft('keep');
+      syncSnapshot();
+      scheduleDebouncedSave();
     },
 
-    shouldSkipImageProcessing(file) {
+    selectArtwork(file) {
+      if (disposed || phase !== 'settled') {
+        return;
+      }
+      const current = selectedFileFromArtwork(artworkStatus, artworkFile);
+      if (Object.is(current, file) && artworkStatus !== 'failed') {
+        return;
+      }
       if (file === undefined) {
-        return false;
-      }
-      if (isPreparedFile(file) || file === restoredFile) {
-        return true;
-      }
-      return file === acceptedFile && preparation !== 'pending';
-    },
-
-    beginImageWatch(file) {
-      const id = imageEpoch + 1;
-      imageEpoch = id;
-      watchKind = 'ignore';
-      if (phase !== 'settled') {
-        return { id, kind: 'ignore' };
-      }
-      const initialEmpty =
-        !sawLiveImage && file === undefined && restoredFile === undefined;
-      const skip = initialEmpty || session.shouldSkipImageProcessing(file);
-      sawLiveImage = true;
-      if (skip) {
-        watchKind = 'skip';
-        return { id, kind: 'skip' };
-      }
-      failedGeneration = null;
-      if (file === undefined) {
-        watchKind = 'clear';
-        preparation = 'idle';
-        currentBundle = null;
-        if (mode === 'autosave') {
-          notice = null;
-          emit();
-        }
+        readEpoch += 1;
         invalidateQueue();
-        return { id, kind: 'clear' };
-      }
-      watchKind = 'prepare';
-      preparation = 'pending';
-      conversion = null;
-      currentBundle = null;
-      invalidateQueue();
-      return { id, kind: 'prepare' };
-    },
-
-    cancelImageWatch(id) {
-      if (id !== imageEpoch) {
-        return;
-      }
-      if (watchKind !== 'prepare' && watchKind !== 'clear') {
-        return;
-      }
-      imageEpoch += 1;
-      watchKind = 'ignore';
-      preparation = 'idle';
-      invalidateQueue();
-    },
-
-    acceptPreview(id, preview) {
-      if (disposed || id !== imageEpoch) {
-        return false;
-      }
-      preparation = 'accepted';
-      acceptedFile = preview.file;
-      restoredFile = undefined;
-      latestState = snapshotForPreview(preview);
-      const provided = preview.bundle
-        ? readArtworkBundle(preview.bundle)
-        : null;
-      if (preview.bundle && !provided) {
-        preparation = 'failed';
-        failedGeneration = id;
+        const restoreRecoveryNotice =
+          mode === 'recover' && notice === null && recoveryNoticeBase !== null;
+        artworkStatus = 'empty';
+        artworkFile = undefined;
+        artworkLogicalSize = null;
         currentBundle = null;
-        applyImageFailureNotice();
-        return true;
-      }
-      if (provided) {
-        currentBundle = provided;
-      }
-      if (mode === 'frozen') {
-        emit();
-        return true;
-      }
-      const epoch = id;
-      const ticket = queueTicket;
-      let cached = conversion;
-      if (!provided && (!cached || cached.epoch !== epoch)) {
-        cached = {
-          epoch,
-          assetKey: createAssetKey(),
-          promise: deps.convertPreviewToBlob(preview.previewUrl),
-        };
-        conversion = cached;
-      }
-      const assetKey = provided ? createAssetKey() : cached?.assetKey;
-      if (!assetKey) {
-        return false;
-      }
-      const conversionPromise: Promise<Blob | ArtworkBundle> = provided
-        ? Promise.resolve(provided)
-        : (cached?.promise ?? Promise.reject(new Error('missing artwork')));
-      void conversionPromise.then(
-        () => undefined,
-        () => undefined,
-      );
-      let cancelWait: () => void = () => undefined;
-      const superseded = new Promise<never>((_resolve, reject) => {
-        cancelWait = () => {
-          reject(new Error('superseded'));
-        };
-      });
-      void superseded.then(
-        () => undefined,
-        () => undefined,
-      );
-      const cancelPriorWait = cancelConversionWait;
-      cancelConversionWait = () => {
-        cancelPriorWait?.();
-        cancelWait();
-      };
-      enqueue(async () => {
-        if (ticket !== queueTicket || epoch !== imageEpoch || disposed) {
-          return;
+        latestState = withArtworkChoice(latestState, null);
+        if (restoreRecoveryNotice) {
+          notice = recoveryNoticeBase;
         }
-        let artwork: ArtworkBundle;
-        try {
-          const converted = await Promise.race([
-            conversionPromise ?? Promise.reject(new Error('missing')),
-            superseded,
-          ]);
-          artwork = provided ?? bundleFromLegacyBlob(converted as Blob, 1, 1);
-        } catch {
-          if (epoch !== imageEpoch || disposed) {
-            return;
-          }
-          failedGeneration = epoch;
-          preparation = 'failed';
-          applyImageFailureNotice();
-          return;
-        }
-        if (ticket !== queueTicket || epoch !== imageEpoch || disposed) {
-          return;
-        }
-        const state = snapshotForPreview(preview);
-        latestState = state;
-        currentBundle = artwork;
-        const json = encodeWorkbenchEnvelopeV8(state, assetKey);
-        const result = await deps.store.commit({
-          kind: 'replace',
-          json,
-          assetKey,
-          previousAssetKey: durableAssetKey,
-          newBlob: artwork,
-        });
-        if (result.ok) {
-          durableAssetKey = assetKey;
-          lastCommittedJson = json;
-        }
-        if (ticket !== queueTicket || epoch !== imageEpoch || disposed) {
-          return;
-        }
-        if (!result.ok) {
-          noteCommitFailure(result);
-          return;
-        }
-        currentBundle = artwork;
-        if (mode === 'autosave' && notice !== null) {
-          notice = null;
-          emit();
-        }
-        recoverIfNeeded();
-      });
-      return true;
-    },
-
-    failPreview(id, message) {
-      if (disposed || id !== imageEpoch) {
+        bumpDraft('keep');
+        syncSnapshot();
+        commitArtworkClear();
         return;
       }
-      preparation = 'failed';
-      failedGeneration = id;
-      applyImageFailureNotice(message);
+      beginArtworkRead(file);
     },
 
     captureArtwork() {
       return currentBundle;
     },
-
-    commitClear(state) {
-      if (disposed) {
-        return;
-      }
-      const cleared = withArtworkChoice(state, null);
-      latestState = cleared;
-      acceptedFile = undefined;
-      restoredFile = undefined;
-      currentBundle = null;
-      preparation = 'idle';
-      failedGeneration = null;
-      if (mode === 'frozen') {
-        return;
-      }
-      const epoch = imageEpoch;
-      const ticket = queueTicket;
-      enqueue(async () => {
-        if (ticket !== queueTicket || epoch !== imageEpoch || disposed) {
-          return;
-        }
-        const snapshot = withArtworkChoice(latestState ?? cleared, null);
-        const json = encodeWorkbenchEnvelopeV8(snapshot, null);
-        const result = await deps.store.commit({
-          kind: 'replace',
-          json,
-          assetKey: null,
-          previousAssetKey: durableAssetKey,
-        });
-        if (result.ok && !disposed) {
-          durableAssetKey = null;
-          lastCommittedJson = json;
-        }
-        if (ticket !== queueTicket || epoch !== imageEpoch || disposed) {
-          return;
-        }
-        if (!result.ok) {
-          mode = 'frozen';
-          notice = workbenchPersistenceCopy.clearFailed;
-          rememberWarning();
-          emit();
-          return;
-        }
-        recoverIfNeeded();
-      });
-    },
-
-    scheduleSnapshot(state) {
-      latestState = { ...state };
-      if (disposed || phase !== 'settled' || mode !== 'autosave') {
-        return;
-      }
-      if (preparation === 'pending' || failedGeneration === imageEpoch) {
-        return;
-      }
-      cancelDebounce();
-      debounce = clock.setTimeout(() => {
-        debounce = null;
-        enqueueMetadata();
-      }, autosaveMs);
-    },
-
-    cancelDebounce,
 
     notifyStoreDisconnected() {
       if (disposed) {
@@ -982,6 +1067,9 @@ export function createWorkbenchPersistenceSession(
 
 export function createBrowserWorkbenchPersistenceSession(): WorkbenchPersistenceSession {
   let session: WorkbenchPersistenceSession | null = null;
+  const artworkReadGate = createArtworkReadGate((file, isCancelled) =>
+    readPreparedArtwork(file, { isCancelled }),
+  );
   const store = createWorkbenchArtworkStore({
     onVersionChange() {
       session?.notifyStoreDisconnected();
@@ -989,7 +1077,8 @@ export function createBrowserWorkbenchPersistenceSession(): WorkbenchPersistence
   });
   session = createWorkbenchPersistenceSession({
     store,
-    convertPreviewToBlob: async (dataUrl) => previewDataUrlToBlob(dataUrl),
+    readArtwork: (file, isCancelled) =>
+      artworkReadGate.submit(file, isCancelled),
     blobToDataUrl: readBlobAsDataUrl,
     decodeImageDataUrl,
     measureImageDataUrl: async (dataUrl) =>
