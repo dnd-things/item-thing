@@ -1,6 +1,8 @@
 'use client';
 
+import { useRef } from 'react';
 import { type Control, Controller, type FieldErrors } from 'react-hook-form';
+import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Checkbox } from '@/components/ui/checkbox';
 import {
@@ -20,13 +22,16 @@ interface ItemDetailsFormProps {
   control: Control<WorkbenchItemDetailsFormValues>;
   formErrors: FieldErrors<WorkbenchItemDetailsFormValues>;
   trigger: (name?: keyof WorkbenchItemDetailsFormValues) => Promise<boolean>;
+  onArtworkSelected?: (file: File | undefined) => void;
 }
 
 export function ItemDetailsForm({
   control,
   formErrors,
   trigger,
+  onArtworkSelected,
 }: ItemDetailsFormProps) {
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
   return (
     <Card className="h-full">
       <CardHeader>
@@ -58,23 +63,52 @@ export function ItemDetailsForm({
                 />
               </Field>
               <Field>
-                <FieldLabel htmlFor="item-image">Image *</FieldLabel>
+                <FieldLabel htmlFor="item-image">Image</FieldLabel>
                 <Controller
                   control={control}
                   name="imageFile"
                   render={({ field }) => (
-                    <Input
-                      id="item-image"
-                      type="file"
-                      accept="image/*"
-                      aria-invalid={Boolean(formErrors.imageFile)}
-                      aria-required
-                      onChange={(event) => {
-                        const nextFile = event.target.files?.[0] ?? undefined;
-                        field.onChange(nextFile);
-                        void trigger('imageFile');
-                      }}
-                    />
+                    <div className="flex flex-col items-start gap-2">
+                      <Input
+                        id="item-image"
+                        type="file"
+                        accept="image/*"
+                        name={field.name}
+                        ref={(node) => {
+                          field.ref(node);
+                          imageInputRef.current = node;
+                          if (node && !(field.value instanceof File)) {
+                            node.value = '';
+                          }
+                        }}
+                        onBlur={field.onBlur}
+                        aria-invalid={Boolean(formErrors.imageFile)}
+                        onChange={(event) => {
+                          const nextFile = event.target.files?.[0] ?? undefined;
+                          onArtworkSelected?.(nextFile);
+                          field.onChange(nextFile);
+                          void trigger('imageFile');
+                        }}
+                      />
+                      {field.value instanceof File ? (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="xs"
+                          onClick={() => {
+                            const input = imageInputRef.current;
+                            if (input) {
+                              input.value = '';
+                            }
+                            onArtworkSelected?.(undefined);
+                            field.onChange(undefined);
+                            void trigger('imageFile');
+                          }}
+                        >
+                          Clear image
+                        </Button>
+                      ) : null}
+                    </div>
                   )}
                 />
                 <FieldDescription>

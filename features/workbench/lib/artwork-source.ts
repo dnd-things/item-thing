@@ -11,8 +11,6 @@ import {
 
 export const ARTWORK_BUNDLE_VERSION = 1 as const;
 
-const preparedFiles = new WeakSet<File>();
-
 export interface ArtworkBundle {
   version: typeof ARTWORK_BUNDLE_VERSION;
   preview: Blob;
@@ -38,15 +36,6 @@ export interface PreparedArtwork {
 }
 
 const canonicalCache = new WeakMap<ArtworkBundle, Promise<CanonicalArtwork>>();
-
-export function markPreparedFile(file: File): File {
-  preparedFiles.add(file);
-  return file;
-}
-
-export function isPreparedFile(file: File): boolean {
-  return preparedFiles.has(file);
-}
 
 export function createArtworkBundle(input: {
   preview: Blob;
